@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Make third_party/ygopro-core buildable: its Lua submodule, then our two engine patches (third_party/patches; each
+# Make third_party/ygopro-core buildable: its Lua submodule, then our engine patches (third_party/patches; each
 # applied once, so running this again is a no-op). Every engine build needs it: build_core.sh (Python), the app
 # (rust/ygoenv-sys checks for it; rust/app/install_linux.sh runs it). Works from any cwd.
 set -euo pipefail
@@ -17,4 +17,8 @@ fi
 # honest-search root reseed (wsp 2026-11-21): a public way to replace the duel RNG state at the root
 if ! grep -q "ygo-zero: replace the duel's RNG state" "$SRC/duel.h"; then
     git -C "$SRC" apply "$ROOT/third_party/patches/ygopro-core-reseed.patch"
+fi
+# Deck position 16: a random place, never the top or the bottom card, without a shuffle (Endless Deck, config/boss_battle)
+if ! grep -q "sequence == 16" "$SRC/field.cpp"; then
+    git -C "$SRC" apply "$ROOT/third_party/patches/ygopro-core-deck-random.patch"
 fi

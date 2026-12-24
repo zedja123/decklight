@@ -454,6 +454,7 @@ def main() -> None:
     ap.add_argument("--emb", default="data/cards/emb/qwen3-0.6b-d512.npz")
     ap.add_argument("--json", type=Path, default=None)
     ap.add_argument("--limit", type=int, default=0, help="compare at most N games (0 = all)")
+    ap.add_argument("--deck-refills", type=int, default=None, help="the seat `stream_obs --deck-refills` named")
     ap.add_argument("--show", type=int, default=5, help="first-difference examples per key")
     ap.add_argument("--fixtures", type=Path, default=None,
                     help="write the decklight-view unit fixtures (packet streams + expected Obs digests) and exit")
@@ -513,7 +514,8 @@ def main() -> None:
             if key not in pkt["streams"]:
                 die(f"game {g}: no stream header for seat {s} in {a.packets}")
             d = pkt["streams"][key]
-            views[s] = StreamView({"main": list(d["main"]), "extra": list(d["extra"])}, cards, seat=s)
+            views[s] = StreamView({"main": list(d["main"]), "extra": list(d["extra"])}, cards, seat=s,
+                                  refills=s == a.deck_refills)
         truth = truth_obs(engine, rec)
         by_seat: dict[int, list[tuple[dict, bytes]]] = defaultdict(list)
         for hdr, blob in events:

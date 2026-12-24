@@ -208,7 +208,8 @@ def run_duel(args, catalog: dict | None = None) -> int:
     session = ClientSession(
         args.host, args.port, args.name, deck, agent,
         view_factory=lambda seat, codes: StreamView(
-            {"main": list(deck.main), "extra": list(deck.extra)}, engine.cards, seat=seat),
+            {"main": list(deck.main), "extra": list(deck.extra)}, engine.cards, seat=seat,
+            refills=bundle.deck_refills),
         proto=proto, password=args.password or "", gameid=args.roomid,
         hand=args.hand or 0, timeout_s=args.timeout, lobby_timeout_s=args.lobby_timeout, record_dir=args.record_dir,
         clock_cap_s=args.clock_cap,

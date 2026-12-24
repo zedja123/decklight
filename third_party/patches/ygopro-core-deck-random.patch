@@ -1,0 +1,15 @@
+diff --git a/field.cpp b/field.cpp
+--- a/field.cpp
++++ b/field.cpp
+@@ -154,6 +154,11 @@ void field::add_card(uint8_t playerid, card* pcard, uint8_t location, uint8_t se
+ 		} else if (sequence == 1) {		//deck bottom
+ 			player[playerid].list_main.insert(player[playerid].list_main.begin(), pcard);
+ 			reset_sequence(playerid, LOCATION_DECK);
++		} else if (sequence == 16) {		//random place, never the top or the bottom card
++			auto& deck = player[playerid].list_main;
++			const auto count = static_cast<int32_t>(deck.size());
++			deck.insert(deck.begin() + (count < 2 ? 0 : pduel->get_next_integer(1, count - 1)), pcard);
++			reset_sequence(playerid, LOCATION_DECK);
+ 		} else {		//deck top & shuffle
+ 			player[playerid].list_main.push_back(pcard);
+ 			pcard->current.sequence = static_cast<uint32_t>(player[playerid].list_main.size() - 1);

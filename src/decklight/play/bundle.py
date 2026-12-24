@@ -12,6 +12,7 @@ A bundle is a dir with `bot.toml`, or a bare `.toml` (the shipped examples in
     emb = "../emb.npz"           # optional (merged card embeddings)
     cards = ["../cards"]         # optional custom card dirs (*.cdb + script/*.lua)
     device = "cpu"           # optional
+    deck_refills = true      # optional: the room's rules add new cards to the bot's Deck (config/boss_battle)
 
 Paths are relative to the bundle dir and may point outside it (the shipped
 examples reference the stock checkpoints). `finetune_deck.py` writes one at the
@@ -31,6 +32,8 @@ from __future__ import annotations
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from decklight.engine import constants as C
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_BUNDLE_DIRS = (REPO_ROOT / "bots", REPO_ROOT / "config" / "bots")
@@ -66,6 +69,7 @@ class Bundle:
     cards: list[str] = field(default_factory=list)
     device: str = "cpu"
     seed: int = 0
+    deck_refills: bool = False
     dir: Path = field(default_factory=Path)
     source: Path = field(default_factory=Path)
 
@@ -91,7 +95,7 @@ class Bundle:
         if not isinstance(data, dict):
             raise BundleError(f"bundle {path}: {toml_path} must be a TOML table")
         known = {"name", "description", "agent", "deck", "ckpt", "value", "emb",
-                 "cards", "device", "seed"}
+                 "cards", "device", "seed", "deck_refills"}
         for k in sorted(set(data) - known):
             problems.append(f"unknown key {k!r}")
 
@@ -108,6 +112,9 @@ class Bundle:
         if not isinstance(name, str) or not name:
             problems.append(f"name must be a non-empty string, got {data.get('name')!r}")
             name = toml_path.stem
+        refills = data.get("deck_refills", False)
+        if not isinstance(refills, bool):
+            problems.append(f"deck_refills must be true or false, got {refills!r}")
         agent = data.get("agent", "random")
         from decklight.play.agents import AGENTS
 
@@ -174,7 +181,9 @@ class Bundle:
                     import numpy as np
 
                     have = {int(c) for c in np.load(emb_path)["codes"]}
-                    missing = sorted({c for c in deck_codes if c not in have})
+                    # A Skill Card leaves the Deck before the first hands, so the policy never reads it.
+                    skills = {c for c, d in (cards_db or {}).items() if d.type & C.TYPE_SKILL}
+                    missing = sorted({c for c in deck_codes if c not in have and c not in skills})
                     if missing:
                         problems.append(f"deck has {len(missing)} codes missing from "
                                         f"embeddings {emb_path}, e.g. {missing[:5]}")
@@ -192,6 +201,7 @@ class Bundle:
                    emb=None if emb_p is None else str(data["emb"]),
                    cards=list(raw_cards), device=str(data.get("device", "cpu")),
                    seed=int(data.get("seed", 0) or 0),
+                   deck_refills=refills,
                    dir=base, source=toml_path)
 
     # --- resolved paths ---

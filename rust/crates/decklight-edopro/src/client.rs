@@ -298,6 +298,8 @@ pub struct ClientConfig {
     pub room_notes: String,
     pub packet_log: Option<PathBuf>,
     pub proto: ProtocolConfig,
+    /// The room's rules refill our deck (`StreamState::with_refills`).
+    pub deck_refills: bool,
     /// The app's completion step for an imported `.yrpX` (see `record::RecordSink`): the client builds only the
     /// base v2 record. Without a sink the base record is written and marked incomplete.
     pub record_sink: Option<crate::record::RecordSink>,
@@ -323,6 +325,7 @@ impl Default for ClientConfig {
             room_notes: String::new(),
             packet_log: None,
             proto: ProtocolConfig::default(),
+            deck_refills: false,
             record_sink: None,
             expect_duels: None,
         }
@@ -966,7 +969,8 @@ impl<'e> ClientSession<'e> {
                                 // The stream view learns the duel's own counts from MSG_START itself.
                                 SeatAgent::Stream(_) => {
                                     let mut v =
-                                        StreamObs::new(&self.main, &self.extra, self.cards, seat as u32, self.engine);
+                                        StreamObs::new(&self.main, &self.extra, self.cards, seat as u32, self.engine)
+                                            .with_refills(self.cfg.deck_refills);
                                     if let Err(e) = v.feed(&f.payload) {
                                         self.alert(&format!("cannot decode MSG_START ({} bytes): {e}", f.payload.len()));
                                         return TIMEOUT;
