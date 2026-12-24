@@ -84,20 +84,25 @@ def run(cmd: list[str], env: dict, rl: Path, keep: Path | None, done: int) -> in
     src = rl / "last.pt"
     seen = src.stat().st_mtime if src.is_file() else None
     p = subprocess.Popen(cmd, env=env)
-    while True:
-        try:
-            code = p.wait(10)
-        except subprocess.TimeoutExpired:
-            code = None
-        if keep is not None:
-            stamp = src.stat().st_mtime if src.is_file() else None
-            if code is not None and stamp is not None:
-                time.sleep(max(0.0, stamp + 3.1 - time.time()))
-            if stamp is not None and stamp != seen and time.time() - stamp >= 3:
-                before, done = done, keep_state(rl, keep, done)
-                seen = stamp if done > before else seen  # a file that was still being written: try again
-        if code is not None:
-            return code
+    try:
+        while True:
+            try:
+                code = p.wait(10)
+            except subprocess.TimeoutExpired:
+                code = None
+            if keep is not None:
+                stamp = src.stat().st_mtime if src.is_file() else None
+                if code is not None and stamp is not None:
+                    time.sleep(max(0.0, stamp + 3.1 - time.time()))
+                if stamp is not None and stamp != seen and time.time() - stamp >= 3:
+                    before, done = done, keep_state(rl, keep, done)
+                    seen = stamp if done > before else seen  # a file that was still being written: try again
+            if code is not None:
+                return code
+    finally:
+        if p.poll() is None:  # interrupted (a notebook's stop button): do not leave the training behind
+            p.terminate()
+            p.wait()
 
 
 def write_bundle(state: dict, init: Path, deck: Path, out: Path, name: str, refills: bool,
@@ -140,7 +145,7 @@ def main() -> None:
     ap.add_argument("--value-init", type=Path, default=ROOT / "data/cache/value_p2/best.pt")
     ap.add_argument("--keep", type=Path, default=None, help="dir that outlives this machine: save the state there and "
                     "continue from it")
-    ap.add_argument("--keep-every", type=int, default=10, help="iterations between two saves (with --keep)")
+    ap.add_argument("--keep-every", type=int, default=20, help="iterations between two saves (with --keep)")
     ap.add_argument("extra", nargs="*", help="more train_rl arguments, after --")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
