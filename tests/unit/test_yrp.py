@@ -5,8 +5,9 @@ import random
 
 import pytest
 
+from decklight.analysis import records2
 from decklight.engine import constants as C
-from decklight.engine.duel import DuelConfig, seed_words
+from decklight.engine.duel import Duel, DuelConfig, seed_words
 from decklight.engine.env import PyEnv
 from decklight.play import match_record as MR
 from decklight.play import yrp as Y
@@ -106,6 +107,38 @@ def test_hint_order_does_not_matter(replay, engine):
     trace[i], trace[i + 1] = trace[i + 1], trace[i]
     rec, problems = Y.to_record(Y.parse_yrpx(Y.write_yrpx(y, trace)), engine, viewer=0, app="t")
     assert problems == [] and tuple(rec.get("add_order", (0, 1))) == order
+
+
+@pytest.mark.parametrize(
+    ("reason", "surrendered", "disconnected", "kind", "text"),
+    [
+        (0, True, False, "surrender", None),
+        (3, False, False, "win_msg", "time limit"),
+        (4, False, True, "disconnect", None),
+        (5, False, False, "win_msg", "invalid response"),
+    ],
+)
+def test_a_win_declared_by_the_server_keeps_its_reason(
+    replay, engine, reason, surrendered, disconnected, kind, text
+):
+    """The server can end a duel the core has not finished; only MSG_WIN's reason byte says how."""
+    _, duel, _, y, _ = replay
+    cut = Y.Yrp(**{**y.__dict__, "responses": y.responses[: len(y.responses) // 2]})
+    part = Duel(engine, duel.config)
+    for r in cut.responses:
+        part.advance()
+        part.respond(r)
+    part.advance()
+    assert part.winner is None
+    data = Y.write_yrpx(cut, [*part.trace, bytes([C.MSG_WIN, 1, reason])])
+    rec, problems = Y.to_record(Y.parse_yrpx(data), engine, viewer=0, app="t")
+    assert problems == [] and rec is not None
+    res = rec["result"]
+    assert (res["winner"], res["reason"]) == (1, reason)
+    assert (res["surrendered"], res["disconnected"]) == (surrendered, disconnected)
+    assert MR.validate(rec) == [] and MR.check(rec, engine) == []
+    end = records2.end_of(res, {"lp": (8000, 8000), "turn": part.turn, "done": False})
+    assert (end["kind"], end["winner"], end.get("reason")) == (kind, 1, text)
 
 
 def test_real_multirole_replay_imports(engine):

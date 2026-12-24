@@ -276,20 +276,23 @@ def _replay(rec: dict, engine: Engine) -> tuple[Duel, list[int]]:
 
 def _result(duel: Duel, x: YrpX) -> dict:
     """From the replayed duel, or from the server's own MSG_WIN when the duel ended outside the core (surrender,
-    timeout, disconnect: the core never sent MSG_WIN)."""
+    timeout, disconnect: the core never sent MSG_WIN). Only its reason byte tells those apart."""
     winner = duel.winner if duel.winner in (0, 1) else None
-    surrendered = False
+    reason = int(duel.win_reason)
+    surrendered = disconnected = False
     if duel.winner is None:
         wins = [m for m in x.messages if m[0] == C.MSG_WIN]
         if wins:
             winner = wins[-1][1] if wins[-1][1] in (0, 1) else None
-            surrendered = True
+            reason = wins[-1][2] if len(wins[-1]) > 2 else MR.WIN_SURRENDERED
+            disconnected = reason == MR.WIN_CONNECTION_LOST
+            surrendered = not disconnected and reason not in MR.SERVER_VERDICTS
     return {
         "winner": winner,
-        "reason": int(duel.win_reason),
+        "reason": reason,
         "turns": int(duel.turn),
         "surrendered": surrendered,
-        "disconnected": False,
+        "disconnected": disconnected,
     }
 
 
