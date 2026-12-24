@@ -71,3 +71,31 @@ def test_trained_bundle(tmp_path):
     out = FB.write_bundle({"a": torch.zeros(2), "value_head.w": torch.ones(1)}, init, deck, tmp_path / "y", "b", True)
     assert set(torch.load(out / "policy/best.pt")) == {"a"}
     assert (out / "policy/metrics.jsonl").is_file() and "deck_refills = true" in (out / "bot.toml").read_text()
+
+
+def test_the_state_is_kept_and_continued(tmp_path):
+    torch = pytest.importorskip("torch")
+    import argparse
+    import os
+
+    import finetune_boss as FB
+
+    rl, keep = tmp_path / "out/rl", tmp_path / "drive"
+    rl.mkdir(parents=True)
+    (rl / "metrics.jsonl").write_text("{}\n")
+    torch.save({"iter": 10}, rl / "last.pt")
+    assert FB.keep_state(rl, keep, 0) == 0 and not keep.exists()  # just written: it may be incomplete
+    os.utime(rl / "last.pt", (1, 1))
+    assert FB.keep_state(rl, keep, 0) == 10 and torch.load(keep / "last.pt")["iter"] == 10
+    (rl / "last.pt").write_bytes(b"half a file")
+    os.utime(rl / "last.pt", (2, 2))
+    assert FB.keep_state(rl, keep, 10) == 10 and torch.load(keep / "last.pt")["iter"] == 10
+
+    a = argparse.Namespace(init="i", value_init="v", players="p", boss_deck="b", lr=1, hours=1, iters=20, extra=[],
+                           out=tmp_path / "out", keep=keep, keep_every=10)
+    torch.save({"iter": 10}, rl / "last.pt")
+    cmd = FB.train_cmd(a, "cpu")
+    assert cmd[cmd.index("--resume") + 1] == str(rl) and cmd[cmd.index("--seed") + 1] == "10"
+    assert cmd[cmd.index("--eval-every") + 1] == "10"
+    a.keep = None
+    assert "--resume" not in FB.train_cmd(a, "cpu")

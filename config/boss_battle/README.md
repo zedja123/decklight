@@ -33,6 +33,9 @@ uv run python scripts/release/export_onnx.py --ckpt runs/boss/bundle/policy/best
     --value data/cache/value_p2/best.pt --emb data/cards/emb/qwen3-0.6b-d512.npz --out runs/boss/onnx
 ```
 
+On a machine that can disappear, such as Google Colab, add `--iters 180 --keep DIR` with a dir that stays (Google Drive).
+The state is saved there every 10 iterations, and the same command continues from it.
+
 ## In rooms
 A client knows its own Deck as the deck list minus the cards it saw leave, which is wrong once the rules add cards. With
 refills it counts the Deck from the messages instead:
