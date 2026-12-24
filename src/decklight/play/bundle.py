@@ -33,12 +33,11 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from decklight.engine import constants as C
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_BUNDLE_DIRS = (REPO_ROOT / "bots", REPO_ROOT / "config" / "bots")
 
 MODEL_AGENTS = ("raw", "product")  # agents that read policy checkpoints/embeddings
+TYPE_SKILL = 0x8000000  # EDOPro's Skill Cards; the core has no constant for it
 
 
 class BundleError(ValueError):
@@ -182,7 +181,7 @@ class Bundle:
 
                     have = {int(c) for c in np.load(emb_path)["codes"]}
                     # A Skill Card leaves the Deck before the first hands, so the policy never reads it.
-                    skills = {c for c, d in (cards_db or {}).items() if d.type & C.TYPE_SKILL}
+                    skills = {c for c, d in (cards_db or {}).items() if d.type & TYPE_SKILL}
                     missing = sorted({c for c in deck_codes if c not in have and c not in skills})
                     if missing:
                         problems.append(f"deck has {len(missing)} codes missing from "

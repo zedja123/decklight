@@ -13,3 +13,18 @@ diff --git a/field.cpp b/field.cpp
  		} else {		//deck top & shuffle
  			player[playerid].list_main.push_back(pcard);
  			pcard->current.sequence = static_cast<uint32_t>(player[playerid].list_main.size() - 1);
+diff --git a/ocgapi.cpp b/ocgapi.cpp
+index 26dc09c..14c30ce 100644
+--- a/ocgapi.cpp
++++ b/ocgapi.cpp
+@@ -70,7 +70,9 @@ void OCG_DuelNewCard(OCG_Duel ocg_duel, const OCG_NewCardInfo* info_ptr) {
+ 		if(game_field.is_location_useable(info.con, info.loc, info.seq)) {
+ 			card* pcard = pduel->new_card(info.code);
+ 			pcard->owner = info.team;
+-			game_field.add_card(info.con, pcard, (uint8_t)info.loc, (uint8_t)info.seq);
++			//a host may count the Deck's cards up here: 16 means a random place only during the duel
++			const auto seq = (info.loc == LOCATION_DECK && info.seq == 16) ? 2 : info.seq;
++			game_field.add_card(info.con, pcard, (uint8_t)info.loc, (uint8_t)seq);
+ 			pcard->current.position = info.pos;
+ 			if(!(info.loc & LOCATION_ONFIELD) || (info.pos & POS_FACEUP)) {
+ 				pcard->enable_field_effect(true);

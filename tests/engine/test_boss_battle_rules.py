@@ -19,7 +19,7 @@ from decklight.engine import constants as C
 from decklight.engine.duel import DuelConfig, Engine
 from decklight.engine.env import PyEnv
 from decklight.engine.resources import default_cdbs, index_scripts, load_cards
-from decklight.play.bundle import Bundle, BundleError
+from decklight.play.bundle import TYPE_SKILL, Bundle, BundleError
 
 SKILL = 999000001
 FIXTURE = ROOT / f"tests/fixtures/boss_battle/c{SKILL}.lua"
@@ -33,7 +33,7 @@ def card_dir(tmp_path_factory):
     (d / "script" / FIXTURE.name).write_bytes(FIXTURE.read_bytes())
     con = sqlite3.connect(d / "skill.cdb")
     con.execute("CREATE TABLE datas (id, ot, alias, setcode, type, atk, def, level, race, attribute, category)")
-    con.execute("INSERT INTO datas VALUES (?, 32, 0, 0, ?, 0, 0, 0, 0, 0, 0)", (SKILL, C.TYPE_SKILL))
+    con.execute("INSERT INTO datas VALUES (?, 32, 0, 0, ?, 0, 0, 0, 0, 0, 0)", (SKILL, TYPE_SKILL))
     con.commit()
     con.close()
     return d
@@ -60,9 +60,11 @@ def _random_game(env, seed: int, each=None) -> list[int]:
 
 
 def test_the_skill_card_refills_the_deck_of_its_owner_only(engine):
-    cfg, sizes, turns = _cfg(1), Counter(), set()
+    cfg, sizes, turns, exact = _cfg(1), Counter(), set(), [0]
     main = Counter(BOSS.main)
-    exact = [True]  # until a card returns to the Deck: then it holds more than the list
+
+    def returned(trace):  # a card went back into the boss's Deck, which then holds more than one copy of it
+        return any(raw[0] == C.MSG_MOVE and raw[6] and raw[15:17] == bytes([1, C.LOCATION_DECK]) for raw in trace)
 
     def check(env, obs):
         assert not (obs["cards"][:, 0] == SKILL).any()  # the policy never reads the Skill Card
@@ -71,16 +73,15 @@ def test_the_skill_card_refills_the_deck_of_its_owner_only(engine):
         if duel.chain_len or duel.phase != C.PHASE_MAIN1:
             return
         deck = Counter(c.code for c in duel.query_location(1, C.LOCATION_DECK) if c)
-        size = sum(deck.values())
-        sizes[size] += 1
-        exact[0] = exact[0] and size <= 40
-        if exact[0] and size == 40:
+        sizes[sum(deck.values())] += 1
+        if not returned(duel.trace):
+            exact[0] += 1
             assert deck == main
 
     env = PyEnv(engine, cfg)
     _random_game(env, 1, check)
     assert not env.duel.log
-    assert min(sizes) >= 40 and len(turns) > 5, sizes
+    assert min(sizes) >= 40 and exact[0] > 5 and len(turns) > 5, (sizes, exact)
     draws = [raw[2] for raw in env.duel.trace if raw[0] == C.MSG_DRAW and raw[1] == 1]
     assert draws[0] == 5 and max(draws[1:]) > 1  # the opening hand, then draws up to 5 cards
     assert len(env.duel.query_location(0, C.LOCATION_DECK)) < 35
