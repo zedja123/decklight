@@ -14,6 +14,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from decklight.play import match_record as MR
+
 FORMAT = "decklight.match/2"
 ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_PATH = ROOT / "docs" / "design" / "schemas" / "match-record-v2.json"
@@ -152,10 +154,13 @@ def end_of(result: dict, final: dict) -> dict:
     """
     winner = result.get("winner")
     lp = [int(final["lp"][0]), int(final["lp"][1])]
+    reason = None
     if result.get("surrendered"):
         kind = "surrender"  # the source (a server .yrpX) recorded it; never inferred from LP
     elif result.get("disconnected"):
         kind = "disconnect"
+    elif not final.get("done") and winner is not None and result.get("reason") in MR.SERVER_VERDICTS:
+        kind, reason = "win_msg", MR.SERVER_VERDICTS[result["reason"]]
     elif not final.get("done"):
         kind = "no_response"
     elif winner is None:
@@ -166,7 +171,8 @@ def end_of(result: dict, final: dict) -> dict:
         kind = "deck_out"
     else:
         kind = "win_msg"
-    return {"kind": kind, "winner": winner, "lp": lp, "turn": int(final["turn"])}
+    end = {"kind": kind, "winner": winner, "lp": lp, "turn": int(final["turn"])}
+    return end if reason is None else {**end, "reason": reason}
 
 
 def save(rec: dict, directory: Path, name: str | None = None) -> Path:

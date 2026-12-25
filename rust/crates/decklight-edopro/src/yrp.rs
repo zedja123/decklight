@@ -611,23 +611,28 @@ pub fn import_yrpx(
     }
 }
 
+/// From the replayed duel, or from the server's own MSG_WIN when the duel ended outside the core; only its reason
+/// byte tells a surrender from a timeout or a disconnect.
 fn result(out: &record::ReplayOut, x: &YrpX) -> Value {
     let mut winner = out.winner;
-    let mut surrendered = false;
+    let mut reason = i64::from(out.win_reason);
+    let (mut surrendered, mut disconnected) = (false, false);
     if winner.is_none() {
         if let Some(m) = x.messages.iter().filter(|m| m[0] == C::MSG_WIN as u8).next_back() {
             if m.len() > 1 && (m[1] == 0 || m[1] == 1) {
                 winner = Some(m[1] as i32);
-                surrendered = true;
+                reason = m.get(2).map_or(0, |&r| i64::from(r));
+                disconnected = reason == i64::from(crate::protocol::WIN_REASON_CONNECTION_LOST);
+                surrendered = !disconnected && record::server_verdict(reason).is_none();
             }
         }
     }
     json!({
         "winner": winner,
-        "reason": out.win_reason,
+        "reason": reason,
         "turns": out.turn,
         "surrendered": surrendered,
-        "disconnected": false,
+        "disconnected": disconnected,
     })
 }
 

@@ -28,6 +28,40 @@ fn real_multirole_replay_imports() {
     assert!(record::check_record(&engine, &rec).is_empty());
 }
 
+/// The same duel cut short, with the MSG_WIN a server sends when it ends a duel itself.
+#[test]
+fn a_win_declared_by_the_server_keeps_its_reason() {
+    let root = repo_root();
+    let cards = load_cards(&default_cdbs(&root.join("third_party/BabelCDB"), &[])).unwrap();
+    let engine = build_engine(&cards, &index_scripts(&root.join("third_party/CardScripts"), &[]).unwrap());
+    let data = std::fs::read(root.join("tests/fixtures/yrpx/multirole-order10.yrpx")).unwrap();
+    let mut x = yrp::parse_yrpx(&data).unwrap();
+    let (full, _) = yrp::to_record(&x, &engine, &root, None, "t", None, None);
+    let responses = {
+        let y = x.yrp.as_mut().unwrap();
+        y.responses.truncate(y.responses.len() / 2);
+        y.responses.clone()
+    };
+    let part = record::replay_responses(&engine, &full.unwrap(), &responses).unwrap();
+    assert!(part.winner.is_none());
+    let trace = yrp::recorded(&part.trace);
+    for (reason, surrendered, disconnected, kind) in
+        [(0u8, true, false, "surrender"), (3, false, false, "win_msg"), (4, false, true, "disconnect")]
+    {
+        x.messages = trace.clone();
+        x.messages.push(vec![5, 1, reason]);
+        let (rec, problems) = yrp::to_record(&x, &engine, &root, None, "t", None, None);
+        assert!(problems.is_empty(), "{problems:?}");
+        let rec = rec.unwrap();
+        assert_eq!(rec["result"]["winner"], 1);
+        assert_eq!(rec["result"]["reason"], reason);
+        assert_eq!(rec["result"]["surrendered"], surrendered);
+        assert_eq!(rec["result"]["disconnected"], disconnected);
+        assert_eq!(rec["end"]["kind"], kind);
+        assert!(record::check_record(&engine, &rec).is_empty());
+    }
+}
+
 #[test]
 fn edopro_main_is_its_own_inverse() {
     for n in 0..5u32 {

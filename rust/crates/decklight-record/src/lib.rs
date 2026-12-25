@@ -214,6 +214,17 @@ pub fn game_key(rec: &Value) -> String {
     sha256_hex(canonical_json(&replay_key(rec)).as_bytes())
 }
 
+/// MSG_WIN reasons a server gives a duel the core never finished (`match_record.SERVER_VERDICTS`; Multirole
+/// `YGOPro/Constants.hpp`): neither a surrender nor a disconnect.
+pub fn server_verdict(reason: i64) -> Option<&'static str> {
+    match reason {
+        3 => Some("time limit"),
+        5 => Some("invalid response"),
+        6 => Some("server error"),
+        _ => None,
+    }
+}
+
 /// `records2.end_of`: the honest end of the duel from the result and the final state. `surrendered` and
 /// `disconnected` come from the source, never inferred from LP; `done` false means the recording stopped early
 /// (`no_response`, never a surrender).
@@ -221,10 +232,13 @@ pub fn end_of(result: &Value, lp: [i64; 2], turn: i64, done: bool) -> Value {
     let winner = result.get("winner").and_then(Value::as_i64);
     let surrendered = result.get("surrendered").and_then(Value::as_bool).unwrap_or(false);
     let disconnected = result.get("disconnected").and_then(Value::as_bool).unwrap_or(false);
+    let verdict = result.get("reason").and_then(Value::as_i64).and_then(server_verdict);
     let kind = if surrendered {
         "surrender"
     } else if disconnected {
         "disconnect"
+    } else if let Some(why) = verdict.filter(|_| !done && winner.is_some()) {
+        return json!({"kind": "win_msg", "winner": winner, "lp": lp, "turn": turn, "reason": why});
     } else if !done {
         "no_response"
     } else if let Some(w) = winner.filter(|w| (0..2).contains(w)) {
@@ -933,5 +947,8 @@ mod tests {
         assert_eq!(end_of(&res, [3000, 500], 9, true)["kind"], "deck_out");
         let res = json!({"winner": 0, "reason": 1, "surrendered": true, "disconnected": false});
         assert_eq!(end_of(&res, [8000, 8000], 9, false)["kind"], "surrender");
+        let res = json!({"winner": 0, "reason": 3, "surrendered": false, "disconnected": false});
+        let end = end_of(&res, [8000, 7500], 4, false);
+        assert_eq!((&end["kind"], &end["reason"]), (&json!("win_msg"), &json!("time limit")));
     }
 }
