@@ -12,6 +12,7 @@ pub mod log;
 pub mod match_memory;
 pub mod protocol;
 pub mod record;
+pub mod side_plans;
 pub mod yrp;
 
 #[cfg(test)]

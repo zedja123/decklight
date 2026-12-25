@@ -1,7 +1,7 @@
 //! What one seat learned in each duel of a match (best of 3): the result and the opponent's revealed cards.
 //!
 //! A port of `src/decklight/edopro/match_memory.py`; the root `tests/fixtures/match_memory.json` checks both.
-//! Nothing plays from it yet.
+//! `side_plans` recognises the opponent's deck from it.
 
 use std::collections::BTreeMap;
 
