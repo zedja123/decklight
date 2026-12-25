@@ -20,7 +20,10 @@
 //!                [--onnx DIR] [--s1-table PATH | --no-s1] --opp-deck-prior DIRS \
 //!                [--belief-timeout 2] [--belief-stop-first-fail 1] [--belief-permuted 0|1] \
 //!                [--search-budget 120] [--max-searches 0] [--conf-skip 0.9] [--out FILE.jsonl] \
-//!                [--stale-cards-ok]
+//!                [--stale-cards-ok] [--deck-refills]
+//!
+//! `--deck-refills`: the room's rules add new cards to our deck (Endless Deck, config/boss_battle), so the policy
+//! reads the deck's contents from the messages, not from the deck list. The search does not know such rules.
 //!
 //! The room clock: `--clock-cap` caps the wait for the opponent (and, minus a 30 s reserve, bounds a turn's
 //! own searching); `--search-budget` (default 120 s **per turn**: EDOPro resets both clocks at each new turn) is
@@ -636,6 +639,7 @@ fn main() {
             "--clock-cap" => cfg.clock_cap = Some(need().parse().unwrap_or_else(|_| die("--clock-cap"))),
             "--record-dir" => cfg.record_dir = PathBuf::from(need()),
             "--packet-log" => cfg.packet_log = Some(PathBuf::from(need())),
+            "--deck-refills" => cfg.deck_refills = true,
             "--no-stream-record" => cfg.stream_record = false,
             "--think" => {
                 let v = need();

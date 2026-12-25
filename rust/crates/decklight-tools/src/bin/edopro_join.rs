@@ -91,6 +91,7 @@ fn main() -> std::process::ExitCode {
                 cfg.side_timeout = Duration::from_secs_f64(need().parse().unwrap_or_else(|_| die("--side-timeout")))
             }
             "--record-dir" => cfg.record_dir = PathBuf::from(need()),
+            "--deck-refills" => cfg.deck_refills = true,
             "--packet-log" => cfg.packet_log = Some(PathBuf::from(need())),
             "--agent" => {
                 agent = match need().as_str() {

@@ -547,6 +547,8 @@ pub struct StreamState<'a> {
     pub seat: u32,
     pub cards_db: &'a BTreeMap<u32, CardData>,
     pub deck_list: BTreeMap<u32, i64>,
+    /// `with_refills`: our deck's cards counted from the messages; `None` = the deck list minus our cards elsewhere.
+    pub deck_now: Option<BTreeMap<u32, i64>>,
     pub extra_list: Vec<u32>,
     pub slots: BTreeMap<(u32, u32), Vec<Option<CardState>>>,
     pub lists: BTreeMap<(u32, u32), Vec<CardState>>,
@@ -588,6 +590,7 @@ impl<'a> StreamState<'a> {
             seat,
             cards_db: cards,
             deck_list,
+            deck_now: None,
             extra_list: deck_extra.to_vec(),
             slots,
             lists,
@@ -603,6 +606,21 @@ impl<'a> StreamState<'a> {
             chain: Vec::new(),
             resolving: None,
             memory: HandMemory::default(),
+        }
+    }
+
+    /// The duel's rules add new cards to our deck (Endless Deck, config/boss_battle), so the deck list minus our cards
+    /// elsewhere is no longer the deck; count its contents from the messages instead. Call it before the first packet.
+    pub fn with_refills(mut self, on: bool) -> Self {
+        self.deck_now = on.then(|| self.deck_list.clone());
+        self
+    }
+
+    /// `with_refills`: one copy of `code` entered (+1) or left (-1) our deck.
+    fn deck_note(&mut self, code: u32, delta: i64) {
+        if let Some(now) = self.deck_now.as_mut().filter(|_| code != 0) {
+            let n = now.entry(code).or_insert(0);
+            *n = (*n + delta).max(0);
         }
     }
 
@@ -638,7 +656,16 @@ impl<'a> StreamState<'a> {
         ((self.lp[0], self.lp[1]), self.chain.clone())
     }
 
-    fn own_deck(&self) -> Vec<CardState> {
+    /// (codes that can be in our deck, number of deck rows).
+    fn deck_left(&self) -> (BTreeMap<u32, i64>, i64) {
+        match &self.deck_now {
+            Some(now) => (now.clone(), now.values().sum::<i64>().min(self.deck_count[self.seat as usize] as i64)),
+            None => self.deck_list_left(),
+        }
+    }
+
+    /// The deck list minus our known cards elsewhere (multiset).
+    fn deck_list_left(&self) -> (BTreeMap<u32, i64>, i64) {
         let mut elsewhere: BTreeMap<u32, i64> = BTreeMap::new();
         for (&(p, _), cards) in &self.slots {
             if p == self.seat {
@@ -691,8 +718,13 @@ impl<'a> StreamState<'a> {
                 }
             }
         }
-        let mut rest = count_sub(&self.deck_list, &elsewhere);
-        let size: i64 = (rest.values().sum::<i64>() - unknown_own).max(0);
+        let rest = count_sub(&self.deck_list, &elsewhere);
+        let size = (rest.values().sum::<i64>() - unknown_own).max(0);
+        (rest, size)
+    }
+
+    fn own_deck(&self) -> Vec<CardState> {
+        let (mut rest, size) = self.deck_left();
         let mut known: BTreeMap<i64, u32> = BTreeMap::new();
         let mut stat: BTreeMap<i64, u32> = BTreeMap::new();
         for (&seq, &code) in &self.deck_seqs {
@@ -885,6 +917,12 @@ impl<'a> StreamState<'a> {
                 let grave = self.lists.get(&(player as u32, C::LOCATION_GRAVE)).cloned().unwrap_or_default();
                 self.deck_count[player] = grave.len() as i32;
                 if player as u32 == self.seat {
+                    if let Some(now) = self.deck_now.as_mut() {
+                        now.clear();
+                        for c in grave.iter().filter(|c| c.code != 0) {
+                            *now.entry(c.code).or_insert(0) += 1;
+                        }
+                    }
                     for c in &grave {
                         if c.code != 0 && c.status & STATUS_OBS_MASK != 0 {
                             self.deck_loose.add((c.code, c.status & STATUS_OBS_MASK), 1);
@@ -1175,6 +1213,9 @@ impl<'a> StreamState<'a> {
                 return Ok(());
             }
             if tc < 2 {
+                if tl == C::LOCATION_DECK && tc == self.seat {
+                    self.deck_note(code, 1);
+                }
                 self.put_to(None, code, tc, tl, ts, tp);
                 self.track_chain_at(hit, code, tc, tl, ts, tp);
             }
@@ -1185,6 +1226,7 @@ impl<'a> StreamState<'a> {
             // and `tp` is the material index (core `card::get_info_location`).
             if fl == C::LOCATION_DECK && fc == self.seat {
                 self.deck_remove(fs);
+                self.deck_note(code, -1);
             }
             self.take_from(fc, fl, fs);
             self.attach_overlay(tc, tl, ts, tp, code);
@@ -1196,6 +1238,7 @@ impl<'a> StreamState<'a> {
         }
         if fl == C::LOCATION_DECK && fc == self.seat {
             self.deck_remove(fs);
+            self.deck_note(code, -1);
         }
         let mut card = self.take_from(fc, fl, fs);
         if card.is_none() && fl & (C::LOCATION_MZONE | C::LOCATION_SZONE) == 0 {
@@ -1207,6 +1250,8 @@ impl<'a> StreamState<'a> {
         if tl == C::LOCATION_DECK && tc == self.seat {
             let status = card.as_ref().map(|c| c.status).unwrap_or(0);
             self.deck_insert(ts, code, status);
+            let known = if code != 0 { code } else { card.as_ref().map_or(0, |c| c.code) };
+            self.deck_note(known, 1);
         }
         self.put_to(card, code, tc, tl, ts, tp);
         self.track_chain_at(hit, code, tc, tl, ts, tp);
@@ -1371,6 +1416,11 @@ impl<'a> StreamState<'a> {
             let size = self.deck_count[p] as i64;
             self.deck_seqs.retain(|&s, _| s < size);
             self.deck_stat.retain(|&s, _| s < size);
+        }
+        if player as u32 == self.seat {
+            for i in 0..drawn as usize {
+                self.deck_note(rd_u32(raw, 6 + 8 * i)?, -1);
+            }
         }
         let lst = self.lists.entry((player as u32, C::LOCATION_HAND)).or_default();
         for i in 0..drawn as usize {
@@ -1933,6 +1983,43 @@ mod tests {
                 }
                 let _ = state().feed(&raw);
             }
+        }
+    }
+
+    fn move_packet(code: u32, from: (u8, u32, u32), to: (u8, u32, u32)) -> Vec<u8> {
+        let mut raw = vec![C::MSG_MOVE as u8];
+        raw.extend(code.to_le_bytes());
+        for (con, loc, seq) in [from, to] {
+            raw.extend([con, loc as u8]);
+            raw.extend(seq.to_le_bytes());
+            raw.extend(0u32.to_le_bytes());
+        }
+        raw.extend(0u32.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn with_refills_the_deck_is_counted_from_the_messages() {
+        for on in [false, true] {
+            let mut st = state().with_refills(on);
+            let mut start = vec![C::MSG_START as u8, 0];
+            start.extend(8000u32.to_le_bytes());
+            start.extend(8000u32.to_le_bytes());
+            for v in [3u16, 0, 3, 0] {
+                start.extend(v.to_le_bytes());
+            }
+            st.feed(&start).unwrap();
+            let mut draw = vec![C::MSG_DRAW as u8, 0];
+            draw.extend(1u32.to_le_bytes());
+            draw.extend(2u32.to_le_bytes());
+            draw.extend(0u32.to_le_bytes());
+            st.feed(&draw).unwrap();
+            // The rules put a new copy of the drawn card into our deck: it comes from nowhere.
+            st.feed(&move_packet(2, (0, 0, 0), (0, C::LOCATION_DECK, 1))).unwrap();
+            let codes: Vec<u32> =
+                st.query_location(0, C::LOCATION_DECK).iter().map(|c| c.as_ref().unwrap().code).collect();
+            assert_eq!(st.deck_count[0], 3);
+            assert_eq!(codes, if on { vec![1, 2, 3] } else { vec![1, 3] });
         }
     }
 

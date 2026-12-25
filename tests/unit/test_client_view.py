@@ -115,9 +115,9 @@ def _resolve_cfg(engine, rec):
     raise AssertionError(f"no deck combo replays game {rec.get('game_idx')}")
 
 
-def _stream_game(rec, seat):
-    engine = Engine()
-    cfg = _resolve_cfg(engine, rec)
+def _stream_game(rec, seat, engine=None, cfg=None, refills=False, card_cols=None):
+    engine = engine or Engine()
+    cfg = cfg or _resolve_cfg(engine, rec)
     truth = PyEnv(engine, cfg, auto_single=True)
     obs = truth.reset()
     truth_obs = []
@@ -138,7 +138,8 @@ def _stream_game(rec, seat):
     env = PyEnv(engine, cfg, auto_single=False)
     env.reset()
     deck = cfg.deck0 if seat == 0 else cfg.deck1
-    st = StreamView({"main": list(deck.main), "extra": list(deck.extra)}, engine.cards, seat=seat)
+    st = StreamView({"main": list(deck.main), "extra": list(deck.extra)}, engine.cards, seat=seat,
+                    refills=refills)
     n0, e0 = len(cfg.deck0.main), len(cfg.deck0.extra)
     n1, e1 = len(cfg.deck1.main), len(cfg.deck1.extra)
     st.feed(P.build_start(cfg.lp, n0, e0, n1, e1, seat))
@@ -172,6 +173,8 @@ def _stream_game(rec, seat):
             assert st.decision is not None and st.needs_answer
             assert [o.kind for o in st.opts] == [o.kind for o in env.opts]
             ta, sa = truth_obs[ti], st.obs()
+            if card_cols is not None:
+                ta, sa = ({**o, "cards": o["cards"][:, :card_cols]} for o in (ta, sa))
             for k in ("cards", "card_mask", "global", "chain", "chain_mask", "actions", "action_mask"):
                 assert ta[k].shape == sa[k].shape, k
                 assert (ta[k] == sa[k]).all(), f"{k} differs at step {i}"

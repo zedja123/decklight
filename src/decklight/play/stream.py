@@ -135,10 +135,14 @@ def deck_card_state(code: int, cards: dict, controller: int, sequence: int) -> C
 class StreamState:
     """A `BoardSource` maintained from the filtered message stream (absolute seats)."""
 
-    def __init__(self, deck_main: list[int], deck_extra: list[int], cards: dict, seat: int) -> None:
+    def __init__(self, deck_main: list[int], deck_extra: list[int], cards: dict, seat: int,
+                 refills: bool = False) -> None:
+        """`refills`: the duel's rules add new cards to our deck (Endless Deck, config/boss_battle), so the deck list
+        minus our cards elsewhere is no longer the deck; its contents are counted from the messages instead."""
         self.seat = seat
         self.cards_db = cards
         self.deck_list = Counter(deck_main)
+        self.deck_now: Counter[int] | None = Counter(deck_main) if refills else None
         self.extra_list = list(deck_extra)
         self.slots: dict[tuple[int, int], list[CardState | None]] = {
             (p, loc): [None] * n for p in (0, 1) for loc, n in _SLOTS.items()
@@ -179,14 +183,20 @@ class StreamState:
     def field_state(self) -> tuple[tuple[int, int], list[Q.ChainLink]]:
         return (self.lp[0], self.lp[1]), list(self.chain)
 
-    def _own_deck(self) -> list[CardState]:
-        """Our deck rows: the deck list minus our known cards elsewhere (multiset).
+    def _deck_note(self, code: int, delta: int) -> None:
+        """`refills`: one copy of `code` entered (+1) or left (-1) our deck."""
+        if self.deck_now is not None and code:
+            self.deck_now[code] = max(0, self.deck_now[code] + delta)
 
-        Cards whose true deck sequence a message revealed keep it, so refs to them
-        map to the right row; the rest fill the remaining sequences in code order
-        (same per-code index sets as the engine's (code, seq) sort: equal codes
-        render identically).
-        """
+    def _deck_left(self) -> tuple[Counter[int], int]:
+        """(codes that can be in our deck, number of deck rows)."""
+        if self.deck_now is not None:
+            rest = +self.deck_now
+            return rest, min(sum(rest.values()), self.deck_count[self.seat])
+        return self._deck_list_left()
+
+    def _deck_list_left(self) -> tuple[Counter[int], int]:
+        """The deck list minus our known cards elsewhere (multiset)."""
         elsewhere: Counter[int] = Counter()
         for (p, _), cards in {**self.slots, **self.lists}.items():
             if p != self.seat:
@@ -215,7 +225,17 @@ class StreamState:
                     else:
                         unknown_own += 1
         rest = self.deck_list - elsewhere
-        size = max(0, sum(rest.values()) - unknown_own)
+        return rest, max(0, sum(rest.values()) - unknown_own)
+
+    def _own_deck(self) -> list[CardState]:
+        """Our deck rows.
+
+        Cards whose true deck sequence a message revealed keep it, so refs to them
+        map to the right row; the rest fill the remaining sequences in code order
+        (same per-code index sets as the engine's (code, seq) sort: equal codes
+        render identically).
+        """
+        rest, size = self._deck_left()
         known: dict[int, int] = {}
         stat: dict[int, int] = {}
         for seq, code in self.deck_seqs.items():
@@ -364,6 +384,8 @@ class StreamState:
             self.deck_count[player] = len(self.lists[(player, C.LOCATION_GRAVE)])
             if player == self.seat:
                 # The grave (public: true statuses) becomes the deck, order unknown.
+                if self.deck_now is not None:
+                    self.deck_now = Counter(c.code for c in self.lists[(player, C.LOCATION_GRAVE)] if c.code)
                 for c in self.lists[(player, C.LOCATION_GRAVE)]:
                     if c.code and c.status & STATUS_OBS_MASK:
                         self.deck_loose[(c.code, c.status & STATUS_OBS_MASK)] += 1
@@ -593,6 +615,8 @@ class StreamState:
             elif to_con in (0, 1):
                 # Detached material re-enters a zone (usually the grave): the holder's
                 # refreshed record drops it, and no record carries its status.
+                if to_loc == C.LOCATION_DECK and to_con == self.seat:
+                    self._deck_note(code, 1)
                 self._put_to(None, code, to_con, to_loc, to_seq, to_pos)
             self._track_chain_at(hit, code, to_con, to_loc, to_seq, to_pos)
             return
@@ -603,6 +627,7 @@ class StreamState:
             # carries the new material list until the holder's zone is next refreshed.
             if from_loc == C.LOCATION_DECK and from_con == self.seat:
                 self._deck_remove(from_seq)
+                self._deck_note(code, -1)
             self._take_from(from_con, from_loc, from_seq)
             self._attach_overlay(to_con, to_loc, to_seq, to_pos, code)
             self._track_chain_at(hit, code, to_con, to_loc, to_seq, to_pos)
@@ -611,6 +636,7 @@ class StreamState:
             return
         if from_loc == C.LOCATION_DECK and from_con == self.seat:
             self._deck_remove(from_seq)
+            self._deck_note(code, -1)
         card = self._take_from(from_con, from_loc, from_seq)
         if card is None and not from_loc & (C.LOCATION_MZONE | C.LOCATION_SZONE):
             # A card this seat held no row for (the opponent's deck) leaves one of its owner's piles: deck,
@@ -619,6 +645,7 @@ class StreamState:
             card = CardState(from_con, from_loc, from_seq, owner=from_con)
         if to_loc == C.LOCATION_DECK and to_con == self.seat:
             self._deck_insert(to_seq, code, card.status if card is not None else 0)
+            self._deck_note(code or (card.code if card is not None else 0), 1)
         self._put_to(card, code, to_con, to_loc, to_seq, to_pos)
         self._track_chain_at(hit, code, to_con, to_loc, to_seq, to_pos)
 
@@ -744,6 +771,8 @@ class StreamState:
         for i in range(drawn):
             (code,) = struct.unpack_from("<I", raw, 6 + 8 * i)
             (pos,) = struct.unpack_from("<I", raw, 6 + 8 * i + 4)
+            if player == self.seat:
+                self._deck_note(code, -1)
             lst.append(CardState(player, C.LOCATION_HAND, len(lst), code, position=pos, owner=player))
 
     def _chain_link(self, raw: bytes) -> Q.ChainLink:
@@ -854,12 +883,12 @@ def loc_id(location: int) -> int:
 class StreamView:
     """A `SeatView` fed by STOC_GAME_MSG payloads (network client)."""
 
-    def __init__(self, deck: list[int] | dict, cards: dict, seat: int = 0) -> None:
+    def __init__(self, deck: list[int] | dict, cards: dict, seat: int = 0, refills: bool = False) -> None:
         if isinstance(deck, dict):
             main, extra = list(deck["main"]), list(deck.get("extra", ()))
         else:
             main, extra = list(deck), []
-        self.state = StreamState(main, extra, cards, seat)
+        self.state = StreamState(main, extra, cards, seat, refills)
         self._cards = cards
         self._dec: Decision | None = None
         self._opts: list[Option] = []
