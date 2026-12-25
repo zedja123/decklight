@@ -16,7 +16,8 @@
 //!
 //!   product_join --deck decks/pool/blue-eyes.ydk --host eu.projectignis.org --port 7911 --roomid N \
 //!                [--name NAME] [--password P] [--hand 1..3] [--timeout 30] [--lobby-timeout 15] \
-//!                [--side-timeout 300] [--clock-cap 900] [--think 0.8,2.5] [--record-dir DIR] [--seed S] \
+//!                [--side-timeout 300] [--side-plans FILE] [--clock-cap 900] [--think 0.8,2.5] \
+//!                [--record-dir DIR] [--seed S] \
 //!                [--onnx DIR] [--s1-table PATH | --no-s1] --opp-deck-prior DIRS \
 //!                [--belief-timeout 2] [--belief-stop-first-fail 1] [--belief-permuted 0|1] \
 //!                [--search-budget 120] [--max-searches 0] [--conf-skip 0.9] [--out FILE.jsonl] \
@@ -46,6 +47,7 @@ use decklight_cards::{build_engine, default_cdbs, index_scripts, load_cards, par
 use decklight_edopro::agent::StreamAgent;
 use decklight_edopro::client::{ClientConfig, ClientSession};
 use decklight_edopro::protocol::{HostInfo, ProtocolConfig};
+use decklight_edopro::side_plans::SidePlans;
 use decklight_onnx::OnnxNets;
 use decklight_search::deck_prior::DeckPrior;
 use decklight_search::honest::HonestRule;
@@ -633,6 +635,11 @@ fn main() {
                     need().parse().unwrap_or_else(|_| die("--side-timeout")),
                 )
             }
+            "--side-plans" => {
+                cfg.side_plans = Some(
+                    SidePlans::load(&PathBuf::from(need()), &root().join("decks/pool")).unwrap_or_else(|e| die(&e)),
+                )
+            }
             "--clock-cap" => cfg.clock_cap = Some(need().parse().unwrap_or_else(|_| die("--clock-cap"))),
             "--record-dir" => cfg.record_dir = PathBuf::from(need()),
             "--packet-log" => cfg.packet_log = Some(PathBuf::from(need())),
@@ -793,6 +800,10 @@ fn main() {
             missing.len(),
             &missing[..missing.len().min(3)]
         ));
+    }
+
+    if cfg.side_plans.as_ref().is_some_and(|p| p.own_deck(&bot_deck).is_none()) {
+        eprintln!("ALERT --side-plans has no plan for {}: it will not side", dpath.display());
     }
 
     let prior = match &prior_dirs {
