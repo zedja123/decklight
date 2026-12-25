@@ -25,4 +25,6 @@ The recognition was checked with cards drawn at random from 679 public and pool 
 A trained list was never taken for another trained list with 12 cards seen. The other decks taken for a trained one are
 mostly relatives that share its engine.
 
+The deck lists are read from a folder `decks` beside the plans file, or from `decks/pool` if there is none.
+
 The match record has one `siding` entry per siding: the recognised opponent, the seat and the swaps.

@@ -49,9 +49,12 @@ impl Siding {
 }
 
 impl SidePlans {
-    /// `final.json` of a training run; the lists of its decks are read from `pool`.
+    /// `final.json` of a training run. The lists of its decks are read from the folder `decks` beside it, or from
+    /// `pool` if there is none (an installed bot has no repository).
     pub fn load(path: &Path, pool: &Path) -> Result<SidePlans, String> {
         let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+        let beside = path.with_file_name("decks");
+        let pool = if beside.is_dir() { &beside } else { pool };
         let v: Value = serde_json::from_str(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::parse(&v, |name| Ok(parse_ydk(&read(&pool.join(format!("{name}.ydk")))?)))
             .map_err(|e| format!("side plans {}: {e}", path.display()))
