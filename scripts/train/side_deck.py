@@ -67,21 +67,35 @@ def write(path, obj):
     tmp.replace(path)
 
 
+def parse_lams(spec):
+    return tuple(float(x.strip()) for x in spec.split(",") if x.strip())
+
+
+def load_train_rows(work, cache_dir=""):
+    """Load training rows from work and optional incremental cache_dir (deduplicated)."""
+    data = []
+    if cache_dir:
+        data.extend(rows(f"{cache_dir}/train-*.jsonl"))
+    data.extend(rows(f"{work}/train-*.jsonl"))
+    return data
+
+
 # ---- duel process ----
 
 class Player:
     """The policy on both sides of many duels at once."""
 
-    def __init__(self, device, envs):
+    def __init__(self, device, envs, ckpt=None, emb=None):
         import torch
 
         from decklight.engine.duel import Engine
         from decklight.eval.bc_policy import BCPolicy
 
+        ckpt_path = Path(ckpt) if ckpt else ROOT / "data/cache/ppoB40/best.pt"
+        emb_path = Path(emb) if emb else ROOT / "data/cards/emb/qwen3-0.6b-d512.npz"
         torch.set_num_threads(1)
         self.engine, self.envs = Engine(), envs
-        self.policy = BCPolicy(ROOT / "data/cache/ppoB40/best.pt", ROOT / "data/cards/emb/qwen3-0.6b-d512.npz", threads=1,
-                               device=device)
+        self.policy = BCPolicy(ckpt_path, emb_path, threads=1, device=device)
 
     def play(self, games):
         """games: (first deck, second deck, seed). -> (winning seat or None, turns, cut at the decision cap) each."""
@@ -207,7 +221,7 @@ def test_batch(player, cards, plans, rng, deals):
 
 def worker(a):
     cards = load(a.decks.split(","))
-    player = Player(a.device, a.envs)
+    player = Player(a.device, a.envs, ckpt=a.ckpt, emb=a.emb)
     rng = random.Random(f"{a.phase}-{a.tag}-{os.getpid()}-{time.time_ns()}")
     out = Path(a.work) / f"{a.phase}-{a.tag}.jsonl"
     while True:
@@ -228,11 +242,13 @@ def make_plans(a, final=False):
     """Fit all training duels -> plans.json (or final.json)."""
     from decklight.web.view import DB
 
-    cards, data = load(a.decks.split(",")), rows(f"{a.work}/train-*.jsonl")
+    cards = load(a.decks.split(","))
+    data = load_train_rows(a.work, a.cache_dir)
     pairs = S.paired(data)
     if len(pairs) < a.min_pairs:
         return "too few duels for a fit"
-    model = S.fit(pairs)
+    lams = parse_lams(a.lam_grid)
+    model = S.fit(pairs, lams=lams)
     ctxs = [(d, o, f) for d in cards for o in cards if o != d for f in (True, False)]
     draws = {} if final else S.draw_plans(model, ctxs, {n: c[1:] for n, c in cards.items()}, 24, np.random.default_rng())
     entries, names = [], DB.names()
@@ -241,19 +257,28 @@ def make_plans(a, final=False):
         plan, gain, se = S.best_plan(model, c, *cards[c[0]][1:]) if model.helps else ([], 0.0, 0.0)
         entries.append({"deck": c[0], "opp": c[1], "first": c[2], "best": plan, "gain": gain, "se": se, "draws": draws.get(c, []),
                         "in": dict(Counter(names[i] for i, _ in plan)), "out": dict(Counter(names[o] for _, o in plan))})
-    # Which seat is better? Unsided duels only; a duel of A against B going first is one of B against A going second.
-    wins = defaultdict(list)
+    # Which seat is better? Use post-side duels when available (with unsided fallback when sparse).
+    wins_post = defaultdict(list)
+    wins_base = defaultdict(list)
     for r in data:
         if r["arm"] == 0 and not r["osided"]:
-            wins[r["deck"], r["opp"], r["first"]].append(r["win"])
-            wins[r["opp"], r["deck"], not r["first"]].append(1 - r["win"])
+            wins_base[r["deck"], r["opp"], r["first"]].append(r["win"])
+            wins_base[r["opp"], r["deck"], not r["first"]].append(1 - r["win"])
+        elif r["arm"] != 0 and r.get("swaps"):
+            wins_post[r["deck"], r["opp"], r["first"]].append(r["win"])
+            wins_post[r["opp"], r["deck"], not r["first"]].append(1 - r["win"])
     second = []
     for d, o in sorted({c[:2] for c in ctxs}):
-        f, s = wins[d, o, True], wins[d, o, False]
+        if a.seat_mode == "post-side":
+            fp, sp = wins_post[d, o, True], wins_post[d, o, False]
+            f, s = (fp, sp) if min(len(fp), len(sp)) > 30 else (wins_base[d, o, True], wins_base[d, o, False])
+        else:
+            f, s = wins_base[d, o, True], wins_base[d, o, False]
         if min(len(f), len(s)) > 30 and np.mean(s) - np.mean(f) > np.sqrt(np.var(f) / len(f) + np.var(s) / len(s)):
             second.append((d, o))
     write(Path(a.work) / ("final.json" if final else "plans.json"),
-          {"duels": len(data), "lambda": model.lam, "helps": bool(model.helps), "contexts": entries, "second": second})
+          {"duels": len(data), "lambda": model.lam, "lam_grid": list(lams), "seat_mode": a.seat_mode,
+           "ckpt": str(a.ckpt), "helps": bool(model.helps), "contexts": entries, "second": second})
     y = np.array([p[3] for p in pairs])
     n = np.array([len(p[2]) for p in pairs])
     by_k = ", ".join(f"{k}: {100 * y[n == k].mean():+.1f}" for k in sorted(set(n)) if (n == k).sum() > 100)
@@ -336,7 +361,8 @@ def run(a):
 
         def start(k):
             cmd = [sys.executable, __file__, "worker", "--phase", name, "--tag", f"{sid}-{k}", "--work", str(work), "--decks", a.decks,
-                   "--device", a.device, "--envs", str(a.envs), "--deals", str(a.deals), "--limit", str(a.limit)]
+                   "--device", a.device, "--envs", str(a.envs), "--deals", str(a.deals), "--limit", str(a.limit),
+                   "--ckpt", a.ckpt, "--emb", a.emb]
             return subprocess.Popen(cmd, env=env, stderr=open(work / "worker-errors.log", "a"))
 
         procs, bad, stuck = [start(k) for k in range(a.procs)], 0, 0
@@ -407,6 +433,16 @@ def main():
     p.add_argument("--min-pairs", type=int, default=500, help="sided duels needed for the first fit")
     p.add_argument("--phase", default="train")
     p.add_argument("--tag", default="0")
+    p.add_argument("--ckpt", default=str(ROOT / "data/cache/ppoB40/best.pt"),
+                   help="policy checkpoint (pass distilled Forge release best.pt after a Forge round)")
+    p.add_argument("--emb", default=str(ROOT / "data/cards/emb/qwen3-0.6b-d512.npz"),
+                   help="card text embeddings npz")
+    p.add_argument("--lam-grid", default="10000,3000,1000,300,100,30",
+                   help="ridge shrinkage grid for CV (widened above 1000)")
+    p.add_argument("--seat-mode", choices=["post-side", "unsided"], default="post-side",
+                   help="use post-side duels for going-second choice (falls back to unsided if sparse)")
+    p.add_argument("--cache-dir", default="",
+                   help="optional previous run dir whose train-*.jsonl rows are reused incrementally")
     a = p.parse_args()
     if a.command == "run":
         run(a)
