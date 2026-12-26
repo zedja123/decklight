@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,11 +30,40 @@ from decklight.forge.pack import archive, build_pack, extract, fingerprint_of, m
 DEFAULT_EMB = ROOT / "data" / "cards" / "emb" / "qwen3-0.6b-d512.npz"
 
 
-def _default_cards_db() -> list[Path]:
-    """The card DBs the engine loads (official + release sets, no custom extras): the pack's cards fingerprint."""
+def _parse_env_paths(var_name: str) -> list[Path]:
+    raw = os.environ.get(var_name, "").strip()
+    if not raw:
+        return []
+    parts = [p.strip() for p in raw.replace(os.pathsep, ",").split(",") if p.strip()]
+    return [Path(p) for p in parts]
+
+
+def _default_cards_db(extra_cdbs: list[Path] | None = None) -> list[Path]:
+    """The card DBs the engine loads (official + release sets, plus optional custom CDBs)."""
     from decklight.engine.resources import default_cdbs
 
-    return default_cdbs(extra_dirs=[])
+    base = default_cdbs(extra_dirs=[])
+    extras: list[Path] = []
+    for p in _parse_env_paths("FORGE_CARDS_DB"):
+        if p not in base and p not in extras:
+            extras.append(p)
+    for p in extra_cdbs or []:
+        if p not in base and p not in extras:
+            extras.append(p)
+    return [*base, *extras]
+
+
+def _resolve_cards_db(cli_cards_db: list[str] | None) -> list[Path]:
+    if cli_cards_db:
+        explicit = [Path(p) for p in cli_cards_db]
+        # Mantém os DBs padrão na frente e anexa os explícitos sem duplicar
+        base = _default_cards_db()
+        merged = list(base)
+        for p in explicit:
+            if p not in merged:
+                merged.append(p)
+        return merged
+    return _default_cards_db()
 
 
 def _core() -> str:
@@ -69,13 +100,14 @@ def _cmd_pack(args: argparse.Namespace) -> int:
         return 1
     train = {"config": info, "seed": seed, "iterations": iterations, "stop": "fixed"}
     _ = args.sources  # accepted; sources stay empty in v1 (optional per brief)
+    cards_db = _resolve_cards_db(args.cards_db)
     out = build_pack(
         ft_policy=policy, train_metrics=train_metrics, release=Path(args.release),
         release_name=args.release_name, archetype=args.archetype,
         train_decks=[Path(p) for p in args.train_decks],
         heldout_decks=[Path(p) for p in (args.heldout_decks or [])], out=Path(args.out),
         contributor={"name": args.contributor}, license=args.license, train=train, sources=None,
-        compute=None, card=None, emb=DEFAULT_EMB, cards_db=_default_cards_db(), core=_core(),
+        compute=None, card=None, emb=DEFAULT_EMB, cards_db=cards_db, core=_core(),
     )
     pack_id = json.loads((out / "pack.json").read_text(encoding="utf-8"))["pack_id"]
     print(f"forge pack: wrote {out} ({pack_id})")
@@ -84,17 +116,23 @@ def _cmd_pack(args: argparse.Namespace) -> int:
 
 def _cmd_validate(args: argparse.Namespace) -> int:
     target = Path(args.pack)
+    tmp: Path | None = None
     if target.suffixes[-2:] == [".tar", ".gz"] or target.suffix == ".tgz":
         tmp = Path(tempfile.mkdtemp(prefix="forge-validate-"))
         try:
             target = extract(target, tmp)
         except ValueError as e:
             print(f"ERROR {e}")
+            shutil.rmtree(tmp, ignore_errors=True)
             return 2
-    cards_db = [Path(p) for p in args.cards_db] if args.cards_db else _default_cards_db()
-    errors, warnings = validate_pack(target, Path(args.release) if args.release else None,
-                                     emb=DEFAULT_EMB, cards_db=cards_db,
-                                     fingerprint=args.fingerprint)
+    try:
+        cards_db = _resolve_cards_db(args.cards_db)
+        errors, warnings = validate_pack(target, Path(args.release) if args.release else None,
+                                         emb=DEFAULT_EMB, cards_db=cards_db,
+                                         fingerprint=args.fingerprint)
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
     for w in warnings:
         print(f"WARN {w}")
     for e in errors:
@@ -122,9 +160,10 @@ def _cmd_credits(args: argparse.Namespace) -> int:
     """One release-notes line per pack, sorted by archetype; exit 2 if any pack is invalid."""
     rows: list[tuple[str, str, str]] = []
     failed = False
+    cards_db = _resolve_cards_db(getattr(args, "cards_db", None))
     for raw in args.packs:
         pack = Path(raw)
-        errors, _warnings = validate_pack(pack)
+        errors, _warnings = validate_pack(pack, cards_db=cards_db)
         if errors:
             print(f"forge credits: {pack} is not a valid pack:", file=sys.stderr)
             for e in errors:
@@ -145,7 +184,8 @@ def _cmd_credits(args: argparse.Namespace) -> int:
 
 
 def _cmd_archive(args: argparse.Namespace) -> int:
-    errors, _warnings = validate_pack(Path(args.pack))
+    cards_db = _resolve_cards_db(getattr(args, "cards_db", None))
+    errors, _warnings = validate_pack(Path(args.pack), cards_db=cards_db)
     if errors:
         for e in errors:
             print(f"ERROR {e}")
@@ -160,7 +200,7 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     except (ValueError, FileExistsError, FileNotFoundError, OSError) as e:
         print(f"forge migrate: {e}", file=sys.stderr)
         return 1
-    cards_db = [Path(p) for p in args.cards_db] if args.cards_db else _default_cards_db()
+    cards_db = _resolve_cards_db(args.cards_db)
     errors, warnings = validate_pack(out, Path(args.release) if args.release else None,
                                      emb=DEFAULT_EMB, cards_db=cards_db)
     for w in warnings:
@@ -187,6 +227,7 @@ def main() -> int:
     p.add_argument("--contributor", default="ygo-zero")
     p.add_argument("--license", default="CC-BY-4.0")
     p.add_argument("--sources", default=None)
+    p.add_argument("--cards-db", nargs="*", default=None)
     p.set_defaults(func=_cmd_pack)
     v = sub.add_parser("validate", help="validate a pack dir or .tar.gz")
     v.add_argument("pack")
@@ -201,10 +242,12 @@ def main() -> int:
     f.set_defaults(func=_cmd_fingerprint)
     c = sub.add_parser("credits", help="print one release-notes line per pack dir")
     c.add_argument("packs", nargs="+", help="pack directories")
+    c.add_argument("--cards-db", nargs="*", default=None)
     c.set_defaults(func=_cmd_credits)
     a = sub.add_parser("archive", help="write <pack_id>.tar.gz (the file to submit) from a valid pack dir")
     a.add_argument("pack")
     a.add_argument("--out-dir", default=".")
+    a.add_argument("--cards-db", nargs="*", default=None)
     a.set_defaults(func=_cmd_archive)
     m = sub.add_parser("migrate", help="migrate a retired v1 pack dir to v2")
     m.add_argument("pack")
