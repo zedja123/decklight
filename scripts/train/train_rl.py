@@ -135,6 +135,7 @@ def _compact_upload_dtype(t: torch.Tensor, precision: str) -> torch.Tensor:
             return t.to(torch.int32)
     return t
 
+
 class H2DStagingCache:
     """Bounded pinned CPU staging buffers + optional dedicated H2D transfer stream."""
 
@@ -217,6 +218,8 @@ class H2DStagingCache:
         if isinstance(src, torch.Tensor) and src.device.type == "cuda":
             idx_dev = torch.as_tensor(slots_np, device=src.device, dtype=torch.long)
             out = src.index_select(0, idx_dev)
+            if compact_float:
+                out = _compact_upload_dtype(out, self.precision)
             if self.use_cuda and self.h2d_stream is not None and src.device != self.dev:
                 with torch.cuda.stream(self.h2d_stream):
                     out = out.to(self.dev, non_blocking=True)
@@ -226,6 +229,8 @@ class H2DStagingCache:
 
         src_t = self._to_cpu_tensor(src)
         gathered = src_t[slots_np] if n > 0 else src_t[:0]
+        if compact_float:
+            gathered = _compact_upload_dtype(gathered, self.precision)
 
         if not self.use_cuda:
             return gathered.to(self.dev)
@@ -242,17 +247,26 @@ class H2DStagingCache:
         torch.cuda.current_stream(self.dev).wait_stream(stream)
         return out
 
-    def gather_to_device(self, data, slots, compact_float: bool = False):
+    def gather_to_device(
+        self,
+        data,
+        slots,
+        compact_float: bool = False,
+        keys: tuple[str, ...] | list[str] | None = None,
+    ):
         slots_np = np.asarray(slots, dtype=np.int64)
         if isinstance(data, dict):
             out = {}
-            for k, v in data.items():
-                out[k] = self._gather_single(f"obs_{k}", v, slots_np, compact_float=compact_float)
+            iter_keys = keys if keys is not None else data.keys()
+            for k in iter_keys:
+                out[k] = self._gather_single(f"obs_{k}", data[k], slots_np, compact_float=compact_float)
             return out
         return self._gather_single("gather", data, slots_np, compact_float=compact_float)
 
-    def upload_tensor(self, key: str, arr_or_tensor) -> torch.Tensor:
+    def upload_tensor(self, key: str, arr_or_tensor, compact_float: bool = False) -> torch.Tensor:
         t = self._to_cpu_tensor(arr_or_tensor)
+        if compact_float:
+            t = _compact_upload_dtype(t, self.precision)
         if not self.use_cuda:
             return t.to(self.dev)
         if t.device.type == "cuda":
@@ -269,6 +283,7 @@ class H2DStagingCache:
                 out = t.to(self.dev, non_blocking=True)
         torch.cuda.current_stream(self.dev).wait_stream(stream)
         return out
+
 
 def _preload_hint_to_gpu(hint: dict, dev: torch.device, precision: str, staging: H2DStagingCache) -> None:
     """Preload hint bank/shards onto GPU when VRAM headroom allows."""
@@ -403,13 +418,7 @@ def apply_focus_deck(pool_train: list, g_decks: list, focus_decks, share: float,
     return new_pool + gaunt, set(range(len(pool), len(pool) + k)), new_pool, gaunt
 
 
-def load_starts_kinds(path: Path, always: bool = False) -> tuple[list, list[str] | None, list[int] | None]:
-    from decklight.rl.dags import to_set_starts
-
-    lines = [json.loads(s) for s in Path(path).read_text().splitlines() if s.strip()]
-    if not lines:
-        raise ValueError(f"no DAGS starts in {path}")
-    starts = [to_set_starts(line) for line in lines]
+def starts_pair_files(path: Path) -> list[Path]:
     if Path(path).is_dir():
         files = [Path(path) / "s1.jsonl", Path(path) / "s2.jsonl"]
     else:
@@ -420,6 +429,20 @@ def load_starts_kinds(path: Path, always: bool = False) -> tuple[list, list[str]
     if missing:
         raise ValueError(f"--dags-starts2 {path}: missing {missing}")
     return files
+
+
+def load_starts_kinds(path: Path, always: bool = False) -> tuple[list, list[str] | None, list[int] | None]:
+    from decklight.rl.dags import to_set_starts
+
+    lines = [json.loads(s) for s in Path(path).read_text().splitlines() if s.strip()]
+    if not lines:
+        raise ValueError(f"no DAGS starts in {path}")
+    starts = [to_set_starts(line) for line in lines]
+    kinds = [start_kind(line) for line in lines]
+    teams = [start_team(line) for line in lines]
+    if always or any(k is not None for k in kinds):
+        return starts, kinds, teams
+    return starts, None, None
 
 
 def load_starts_pair(path: Path) -> tuple[list, list[str], list[int], list[Path]]:
