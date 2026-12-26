@@ -94,7 +94,19 @@ class BCPolicy:
         self.hist = int(a.get("hist", 0) or 0)
         self.known = bool(a.get("known", False))
         self.model = make_policy(emb, a)
-        self.model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in state.items()})
+cleaned = {}
+        for k, v in state.items():
+            key = k
+            for prefix in ("module.", "policy.", "model."):
+                if key.startswith(prefix):
+                    key = key[len(prefix):]
+            if key == "value_head" or key.startswith(("value_head.", "q_head.")):
+                continue
+            cleaned[key] = v.float() if v.is_floating_point() else v
+
+        missing, unexpected = self.model.load_state_dict(cleaned, strict=False)
+        if missing or unexpected:
+            raise RuntimeError(f"Incompatible state_dict for BCPolicy: missing={missing}, unexpected={unexpected}")
         self.device = torch.device(device)
         self.model.to(self.device).eval()
         self.temperature, self.batch = temperature, batch
