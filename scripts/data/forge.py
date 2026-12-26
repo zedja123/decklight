@@ -38,16 +38,31 @@ def _parse_env_paths(var_name: str) -> list[Path]:
     return [Path(p) for p in parts]
 
 
+def _expand_cdb_paths(paths: list[Path]) -> list[Path]:
+    out: list[Path] = []
+    for p in paths:
+        if p.is_dir():
+            for cdb in sorted(p.rglob("*.cdb")):
+                if cdb not in out:
+                    out.append(cdb)
+        elif p.is_file() and p not in out:
+            out.append(p)
+    return out
+
+
 def _default_cards_db(extra_cdbs: list[Path] | None = None) -> list[Path]:
     """The card DBs the engine loads (official + release sets, plus optional custom CDBs)."""
     from decklight.engine.resources import default_cdbs
 
     base = default_cdbs(extra_dirs=[])
     extras: list[Path] = []
-    for p in _parse_env_paths("FORGE_CARDS_DB"):
+    for p in _expand_cdb_paths(_parse_env_paths("FORGE_CARDS_DB")):
         if p not in base and p not in extras:
             extras.append(p)
-    for p in extra_cdbs or []:
+    for p in _expand_cdb_paths(_parse_env_paths("YGO_EXTRA_CARDS")):
+        if p not in base and p not in extras:
+            extras.append(p)
+    for p in _expand_cdb_paths(extra_cdbs or []):
         if p not in base and p not in extras:
             extras.append(p)
     return [*base, *extras]
@@ -55,7 +70,7 @@ def _default_cards_db(extra_cdbs: list[Path] | None = None) -> list[Path]:
 
 def _resolve_cards_db(cli_cards_db: list[str] | None) -> list[Path]:
     if cli_cards_db:
-        explicit = [Path(p) for p in cli_cards_db]
+        explicit = _expand_cdb_paths([Path(p) for p in cli_cards_db])
         # Mantém os DBs padrão na frente e anexa os explícitos sem duplicar
         base = _default_cards_db()
         merged = list(base)
