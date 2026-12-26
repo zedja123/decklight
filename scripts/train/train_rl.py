@@ -135,7 +135,7 @@ def _compact_upload_dtype(t: torch.Tensor, precision: str) -> torch.Tensor:
             return t.to(torch.int32)
     return t
 
-def starts_class H2DStagingCache:
+class H2DStagingCache:
     """Bounded pinned CPU staging buffers + optional dedicated H2D transfer stream."""
 
     def __init__(
@@ -408,7 +408,6 @@ def load_starts_kinds(path: Path, always: bool = False) -> tuple[list, list[str]
     if not lines:
         raise ValueError(f"no DAGS starts in {path}")
     starts = [to_set_starts(line) for line in lines]
-    if alwapair_files(path: Path) -> list[Path]:
     if Path(path).is_dir():
         files = [Path(path) / "s1.jsonl", Path(path) / "s2.jsonl"]
     else:
