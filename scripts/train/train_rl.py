@@ -135,105 +135,66 @@ def _compact_upload_dtype(t: torch.Tensor, precision: str) -> torch.Tensor:
             return t.to(torch.int32)
     return t
 
-
 class H2DStagingCache:
-    """Reusable pinned CPU staging buffers + optional dedicated H2D transfer stream."""
+    """Bounded pinned CPU staging buffers + optional dedicated H2D transfer stream."""
 
-    def __init__(self, dev: torch.device, precision: str = "bf16") -> None:
+    def __init__(
+        self,
+        dev: torch.device,
+        precision: str = "bf16",
+        max_pin_bytes: int = 2 * 1024**3,  # 2 GiB cap on pinned staging RAM
+    ) -> None:
         self.dev = dev
         self.precision = precision
         self.use_cuda = dev.type == "cuda"
+        self.max_pin_bytes = max_pin_bytes
         self.h2d_stream = torch.cuda.Stream(dev) if self.use_cuda else None
         self._pin_bufs: dict[tuple[str, tuple[int, ...], torch.dtype], torch.Tensor] = {}
+        self._pin_bytes = 0
         self._idx_pin: dict[tuple[int, torch.dtype], torch.Tensor] = {}
 
-    def _get_pin_buffer(self, key: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-        sig = (key, shape, dtype)
-        buf = self._pin_bufs.get(sig)
-        if buf is None:
-            buf = torch.empty(shape, dtype=dtype, pin_memory=self.use_cuda)
+    def _bucket_n(self, n: int) -> int:
+        # Round up to powers/multiples to avoid per-iteration shape churn
+        if n <= 1024:
+            return 1024
+        return ((n + 4095) // 4096) * 4096
+
+    def _evict_if_needed(self, incoming_bytes: int) -> None:
+        while self._pin_bufs and (self._pin_bytes + incoming_bytes > self.max_pin_bytes):
+            oldest_key = next(iter(self._pin_bufs))
+            buf = self._pin_bufs.pop(oldest_key)
+            self._pin_bytes -= buf.numel() * buf.element_size()
+
+    def _get_pin_buffer(self, key: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor | None:
+        if not self.use_cuda:
+            return None
+        n_bkt = self._bucket_n(shape[0]) if shape else 0
+        bkt_shape = (n_bkt,) + shape[1:] if shape else shape
+        sig = (key, bkt_shape, dtype)
+        buf = self._pin_bufs.pop(sig, None)
+        if buf is not None:
+            # Re-insert at end (LRU)
             self._pin_bufs[sig] = buf
+            return buf
+        elem = torch.empty((), dtype=dtype).element_size()
+        need = (n_bkt * int(np.prod(shape[1:], dtype=np.int64)) if shape else 1) * elem
+        if need > self.max_pin_bytes:
+            return None
+        self._evict_if_needed(need)
+        try:
+            buf = torch.empty(bkt_shape, dtype=dtype, pin_memory=True)
+        except RuntimeError:
+            # Fallback if host shm/pinned allocation fails
+            self.clear()
+            return None
+        self._pin_bufs[sig] = buf
+        self._pin_bytes += buf.numel() * buf.element_size()
         return buf
 
-    def _get_idx_pin(self, n: int, dtype: torch.dtype = torch.int64) -> torch.Tensor:
-        sig = (n, dtype)
-        buf = self._idx_pin.get(sig)
-        if buf is None:
-            buf = torch.empty((n,), dtype=dtype, pin_memory=self.use_cuda)
-            self._idx_pin[sig] = buf
-        return buf
-
-    def gather_to_device(
-        self,
-        src_map: dict[str, object],
-        indices: np.ndarray | torch.Tensor,
-        keys: tuple[str, ...] | list[str] | None = None,
-        compact_float: bool = False,
-        stream: torch.cuda.Stream | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Gather rows via pinned staging + non_blocking H2D transfer."""
-        idx_t = indices if isinstance(indices, torch.Tensor) else torch.as_tensor(indices, dtype=torch.int64)
-        idx_cpu = idx_t.detach().to(device="cpu", dtype=torch.int64)
-        n = int(idx_cpu.numel())
-        use_keys = list(keys) if keys is not None else list(src_map.keys())
-        xfer_stream = stream if stream is not None else self.h2d_stream
-
-        pin_idx = self._get_idx_pin(n, torch.int64)
-        pin_idx.copy_(idx_cpu)
-
-        out: dict[str, torch.Tensor] = {}
-        ctx = torch.cuda.stream(xfer_stream) if (self.use_cuda and xfer_stream is not None) else contextlib.nullcontext()
-        with ctx:
-            if self.use_cuda and xfer_stream is not None:
-                xfer_stream.wait_stream(torch.cuda.current_stream(self.dev))
-            for k in use_keys:
-                raw = src_map[k]
-                if isinstance(raw, torch.Tensor) and raw.device.type == "cuda":
-                    t = raw.index_select(0, idx_cpu.to(self.dev, non_blocking=True))
-                    if compact_float:
-                        t = _compact_upload_dtype(t, self.precision)
-                    out[k] = t
-                    continue
-                src_t = _as_cpu_tensor(raw)
-                shape = (n,) + tuple(src_t.shape[1:])
-                pin = self._get_pin_buffer(k, shape, src_t.dtype)
-                if isinstance(raw, np.ndarray):
-                    # Direct row copy into pinned staging buffer without extra contiguous allocation
-                    np.take(raw, pin_idx.numpy(), axis=0, out=pin.numpy())
-                else:
-                    torch.index_select(src_t, 0, pin_idx, out=pin)
-                dst = pin.to(self.dev, non_blocking=self.use_cuda)
-                if compact_float:
-                    dst = _compact_upload_dtype(dst, self.precision)
-                out[k] = dst
-        if self.use_cuda and xfer_stream is not None:
-            torch.cuda.current_stream(self.dev).wait_stream(xfer_stream)
-        return out
-
-    def upload_tensor(
-        self,
-        key: str,
-        arr,
-        compact_float: bool = False,
-        stream: torch.cuda.Stream | None = None,
-    ) -> torch.Tensor:
-        if isinstance(arr, torch.Tensor) and arr.device.type == "cuda":
-            return _compact_upload_dtype(arr, self.precision) if compact_float else arr
-        src_t = _as_cpu_tensor(arr)
-        xfer_stream = stream if stream is not None else self.h2d_stream
-        pin = self._get_pin_buffer(key, tuple(src_t.shape), src_t.dtype)
-        pin.copy_(src_t)
-        ctx = torch.cuda.stream(xfer_stream) if (self.use_cuda and xfer_stream is not None) else contextlib.nullcontext()
-        with ctx:
-            if self.use_cuda and xfer_stream is not None:
-                xfer_stream.wait_stream(torch.cuda.current_stream(self.dev))
-            dst = pin.to(self.dev, non_blocking=self.use_cuda)
-            if compact_float:
-                dst = _compact_upload_dtype(dst, self.precision)
-        if self.use_cuda and xfer_stream is not None:
-            torch.cuda.current_stream(self.dev).wait_stream(xfer_stream)
-        return dst
-
+    def clear(self) -> None:
+        self._pin_bufs.clear()
+        self._idx_pin.clear()
+        self._pin_bytes = 0
 
 def _preload_hint_to_gpu(hint: dict, dev: torch.device, precision: str, staging: H2DStagingCache) -> None:
     """Preload hint bank/shards onto GPU when VRAM headroom allows."""
@@ -2718,6 +2679,10 @@ def main() -> None:
                 upd_err = f"{type(e).__name__}: {str(e)[:300]}"
                 agg_mean, t_update = {}, 0.0
             dfail_if_any(not upd_ok, lambda e=upd_err: f"iteration {it}: update failed ({e})")
+            del use_pre, pre_bundle, obs_gpu_iter
+            if dev.type == "cuda" and it % 20 == 0:
+                staging.clear()
+                torch.cuda.empty_cache()
             if is_dist and it == 1:
                 check_params_match("iteration 1")
             note_qev(it, agg_mean, warm)
@@ -3095,6 +3060,10 @@ def main() -> None:
             upd_err2 = f"{type(e).__name__}: {str(e)[:300]}"
             agg_mean, t_update = {}, 0.0
         dfail_if_any(not upd_ok2, lambda e=upd_err2: f"iteration {it}: update failed ({e})")
+        del use_pre2, pre_bundle2, obs_gpu_iter2
+        if dev.type == "cuda" and it % 20 == 0:
+            staging.clear()
+            torch.cuda.empty_cache()
         if is_dist and it == 1:
             check_params_match("iteration 1")
         note_qev(it, agg_mean, warm)
