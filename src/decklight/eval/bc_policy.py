@@ -94,7 +94,7 @@ class BCPolicy:
         self.hist = int(a.get("hist", 0) or 0)
         self.known = bool(a.get("known", False))
         self.model = make_policy(emb, a)
-cleaned = {}
+        cleaned = {}
         for k, v in state.items():
             key = k
             for prefix in ("module.", "policy.", "model."):
