@@ -135,11 +135,6 @@ def _compact_upload_dtype(t: torch.Tensor, precision: str) -> torch.Tensor:
             return t.to(torch.int32)
     return t
 
-ys or any("kind" in line for line in lines):
-        return starts, [start_kind(line) for line in lines], [start_team(line) for line in lines]
-    return starts, None, None
-
-
 def starts_class H2DStagingCache:
     """Bounded pinned CPU staging buffers + optional dedicated H2D transfer stream."""
 
