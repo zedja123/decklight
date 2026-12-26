@@ -202,8 +202,10 @@ class H2DStagingCache:
             if dtype is not None and t.dtype != dtype:
                 t = t.to(dtype)
             return t
-        t = torch.as_numpy(arr_or_tensor) if hasattr(arr_or_tensor, "__array__") else arr_or_tensor
-        t = torch.as_tensor(t)
+        if hasattr(arr_or_tensor, "__array__"):
+            t = torch.from_numpy(np.ascontiguousarray(np.asarray(arr_or_tensor)))
+        else:
+            t = torch.as_tensor(arr_or_tensor)
         if dtype is not None and t.dtype != dtype:
             t = t.to(dtype)
         return t
