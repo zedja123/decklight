@@ -135,7 +135,12 @@ def _compact_upload_dtype(t: torch.Tensor, precision: str) -> torch.Tensor:
             return t.to(torch.int32)
     return t
 
-class H2DStagingCache:
+ys or any("kind" in line for line in lines):
+        return starts, [start_kind(line) for line in lines], [start_team(line) for line in lines]
+    return starts, None, None
+
+
+def starts_class H2DStagingCache:
     """Bounded pinned CPU staging buffers + optional dedicated H2D transfer stream."""
 
     def __init__(
@@ -195,6 +200,78 @@ class H2DStagingCache:
         self._pin_bufs.clear()
         self._idx_pin.clear()
         self._pin_bytes = 0
+
+    def _to_cpu_tensor(self, arr_or_tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+        if isinstance(arr_or_tensor, torch.Tensor):
+            t = arr_or_tensor.detach()
+            if dtype is not None and t.dtype != dtype:
+                t = t.to(dtype)
+            return t
+        t = torch.as_numpy(arr_or_tensor) if hasattr(arr_or_tensor, "__array__") else arr_or_tensor
+        t = torch.as_tensor(t)
+        if dtype is not None and t.dtype != dtype:
+            t = t.to(dtype)
+        return t
+
+    def _gather_single(self, key: str, src, slots: np.ndarray, compact_float: bool = False) -> torch.Tensor:
+        slots_np = np.asarray(slots, dtype=np.int64)
+        n = int(slots_np.shape[0])
+
+        if isinstance(src, torch.Tensor) and src.device.type == "cuda":
+            idx_dev = torch.as_tensor(slots_np, device=src.device, dtype=torch.long)
+            out = src.index_select(0, idx_dev)
+            if self.use_cuda and self.h2d_stream is not None and src.device != self.dev:
+                with torch.cuda.stream(self.h2d_stream):
+                    out = out.to(self.dev, non_blocking=True)
+            else:
+                out = out.to(self.dev, non_blocking=True)
+            return out
+
+        src_t = self._to_cpu_tensor(src)
+        gathered = src_t[slots_np] if n > 0 else src_t[:0]
+
+        if not self.use_cuda:
+            return gathered.to(self.dev)
+
+        pin = self._get_pin_buffer(key, tuple(gathered.shape), gathered.dtype)
+        stream = self.h2d_stream or torch.cuda.current_stream(self.dev)
+        with torch.cuda.stream(stream):
+            if pin is not None and n > 0:
+                pin[:n].copy_(gathered)
+                out = torch.empty(gathered.shape, dtype=gathered.dtype, device=self.dev)
+                out.copy_(pin[:n], non_blocking=True)
+            else:
+                out = gathered.to(self.dev, non_blocking=True)
+        torch.cuda.current_stream(self.dev).wait_stream(stream)
+        return out
+
+    def gather_to_device(self, data, slots, compact_float: bool = False):
+        slots_np = np.asarray(slots, dtype=np.int64)
+        if isinstance(data, dict):
+            out = {}
+            for k, v in data.items():
+                out[k] = self._gather_single(f"obs_{k}", v, slots_np, compact_float=compact_float)
+            return out
+        return self._gather_single("gather", data, slots_np, compact_float=compact_float)
+
+    def upload_tensor(self, key: str, arr_or_tensor) -> torch.Tensor:
+        t = self._to_cpu_tensor(arr_or_tensor)
+        if not self.use_cuda:
+            return t.to(self.dev)
+        if t.device.type == "cuda":
+            return t.to(self.dev, non_blocking=True)
+        pin = self._get_pin_buffer(key, tuple(t.shape), t.dtype)
+        stream = self.h2d_stream or torch.cuda.current_stream(self.dev)
+        with torch.cuda.stream(stream):
+            if pin is not None and t.numel() > 0:
+                n = t.shape[0]
+                pin[:n].copy_(t)
+                out = torch.empty(t.shape, dtype=t.dtype, device=self.dev)
+                out.copy_(pin[:n], non_blocking=True)
+            else:
+                out = t.to(self.dev, non_blocking=True)
+        torch.cuda.current_stream(self.dev).wait_stream(stream)
+        return out
 
 def _preload_hint_to_gpu(hint: dict, dev: torch.device, precision: str, staging: H2DStagingCache) -> None:
     """Preload hint bank/shards onto GPU when VRAM headroom allows."""
@@ -336,12 +413,7 @@ def load_starts_kinds(path: Path, always: bool = False) -> tuple[list, list[str]
     if not lines:
         raise ValueError(f"no DAGS starts in {path}")
     starts = [to_set_starts(line) for line in lines]
-    if always or any("kind" in line for line in lines):
-        return starts, [start_kind(line) for line in lines], [start_team(line) for line in lines]
-    return starts, None, None
-
-
-def starts_pair_files(path: Path) -> list[Path]:
+    if alwapair_files(path: Path) -> list[Path]:
     if Path(path).is_dir():
         files = [Path(path) / "s1.jsonl", Path(path) / "s2.jsonl"]
     else:
