@@ -121,8 +121,20 @@ def load_net(ckpt: Path, emb: dict, a: dict, value: bool, q: bool = False) -> Po
     net = make_policy(emb, a, dropout=0.0, value=value, q=q)
     state = torch.load(ckpt, map_location="cpu")
     state = state.get("model", state)
-    missing, unexpected = net.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in state.items()},
-                                              strict=False)  # fmt: skip
+
+    cleaned = {}
+    for k, v in state.items():
+        key = k
+        for prefix in ("module.", "policy.", "model."):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+        if not value and (key == "value_head" or key.startswith("value_head.")):
+            continue
+        if not q and (key == "q_head" or key.startswith("q_head.")):
+            continue
+        cleaned[key] = v.float() if v.is_floating_point() else v
+
+    missing, unexpected = net.load_state_dict(cleaned, strict=False)
     ok = all(k.startswith("value_head.") or (q and k.startswith("q_head.")) for k in missing)
     assert not unexpected and ok, (missing, unexpected)
     return net
