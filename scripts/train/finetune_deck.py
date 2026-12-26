@@ -206,6 +206,10 @@ def main() -> None:
     ap.add_argument("--extra-cards", default=None,
                     help="custom card dirs (os.pathsep-separated) for the bundle; "
                          "default: today's YGO_EXTRA_CARDS fallback")
+    ap.add_argument("--resume", type=Path, default=None,
+                      help="continue from a previous rl/ dir (with last.pt) or a .pt checkpoint")
+    ap.add_argument("--resume-iter", type=int, default=1,
+                      help="starting iteration when --resume points to a standalone .pt (must be > 0)")
     args, extra = ap.parse_known_args()
     if extra and extra[0] == "--":
         extra = extra[1:]
@@ -226,6 +230,27 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     rl_out.mkdir(parents=True, exist_ok=True)
 
+    resume_dir: Path | None = None
+    if args.resume is not None:
+        if not args.resume.exists():
+            fail(f"--resume {args.resume} missing")
+        if args.resume.is_dir():
+            if not (args.resume / "last.pt").is_file():
+                fail(f"--resume {args.resume}: no last.pt")
+            resume_dir = args.resume
+        elif args.resume.suffix == ".pt":
+            raw = torch.load(args.resume, map_location="cpu", weights_only=False)
+            if isinstance(raw, dict) and "model" in raw and "opt" in raw and int(raw.get("iter", 0)) > 0:
+                resume_dir = args.resume.parent
+            else:
+                fail(
+                    f"--resume {args.resume}: standalone .pt lacks optimizer state ('opt') and 'iter' "
+                    f"required by train_rl.py --resume; pass an rl/ directory with last.pt or "
+                    f"use --init instead"
+                )
+        else:
+            fail(f"--resume {args.resume}: expected a directory with last.pt or a .pt file")
+
     cmd = [sys.executable, str(ROOT / "scripts/train/train_rl.py"),
            "--init", str(args.init), "--value-init", str(args.value_init),
            "--focus-deck", *[str(p) for p in args.deck], "--focus-share", str(args.share),
@@ -237,6 +262,8 @@ def main() -> None:
         cmd.append("--no-ygoagent")
     if args.snap_every > 0:
         cmd += ["--save-every", str(args.snap_every)]
+    if resume_dir is not None:
+        cmd += ["--resume", str(resume_dir)]
     cmd += extra
     print(f"[finetune] {' '.join(cmd)}", flush=True)
     r = subprocess.run(cmd, check=False)
