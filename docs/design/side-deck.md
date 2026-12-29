@@ -12,6 +12,8 @@ policy on both sides, and then tests the plans in whole best-of-3 matches. No ro
 - Two of the five plans are random. The others are the best plans under random draws of the model's weights (Thompson
   sampling), so most duels go to plausible plans.
 - A plan grows by one swap at a time while the estimated gain minus one standard error rises. "No swap" is the default.
+- Unsided duels decide which seat is better. `--seat-mode post-side` uses the sided training duels instead; their swaps
+  are exploratory, not the final plan, and the option has no match test yet.
 
 ## Test
 - Test deals come from another seed range than training deals.

@@ -257,9 +257,9 @@ def make_plans(a, final=False):
         plan, gain, se = S.best_plan(model, c, *cards[c[0]][1:]) if model.helps else ([], 0.0, 0.0)
         entries.append({"deck": c[0], "opp": c[1], "first": c[2], "best": plan, "gain": gain, "se": se, "draws": draws.get(c, []),
                         "in": dict(Counter(names[i] for i, _ in plan)), "out": dict(Counter(names[o] for _, o in plan))})
-    # Which seat is better? Unsided duels by default. post-side reads the sided ones, but their swaps are mostly the
-    # random plans of training, not the plan the player will use, and up to five of them share a deal: one mean per
-    # deal, or the error would be too small. Keyed by deal, so a row that is in two folders counts once.
+    # Which seat is better? Unsided duels by default. post-side reads the sided ones, but their swaps are random
+    # or exploratory plans of training, not the plan the player will use, and up to five of them share a deal: one mean
+    # per deal, or the error would be too small. Keyed by deal, so a row that is in two folders counts once.
     base, post = defaultdict(dict), defaultdict(lambda: defaultdict(dict))
     for r in data:
         for deck, opp, first, win in ((r["deck"], r["opp"], r["first"], r["win"]),
