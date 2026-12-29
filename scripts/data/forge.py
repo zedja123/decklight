@@ -70,8 +70,10 @@ def _default_cards_db(extra_cdbs: list[Path] | None = None) -> list[Path]:
 
 def _resolve_cards_db(cli_cards_db: list[str] | None) -> list[Path]:
     if cli_cards_db:
+        missing = [p for p in cli_cards_db if not Path(p).exists()]
+        if missing:  # a skipped DB would leave a wrong cards fingerprint in the pack
+            raise SystemExit(f"forge: --cards-db not found: {', '.join(missing)}")
         explicit = _expand_cdb_paths([Path(p) for p in cli_cards_db])
-        # Mantém os DBs padrão na frente e anexa os explícitos sem duplicar
         base = _default_cards_db()
         merged = list(base)
         for p in explicit:

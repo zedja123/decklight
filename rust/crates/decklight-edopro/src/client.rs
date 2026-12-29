@@ -14,7 +14,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use decklight_cards::CardData;
+use decklight_cards::{CardData, Deck};
 use decklight_core::constants as C;
 use decklight_core::messages as M;
 use decklight_view::StreamObs;
@@ -23,6 +23,7 @@ use ygoenv_sys::{Decision, Engine};
 
 use crate::agent::{Agent, StreamAgent};
 use crate::log::PacketLog;
+use crate::match_memory::MatchMemory;
 use crate::protocol::{
     self, CTOS_CREATE_GAME, CTOS_HAND_RESULT, CTOS_HS_READY, CTOS_HS_START, CTOS_JOIN_GAME,
     CTOS_PLAYER_INFO, CTOS_REMATCH_RESPONSE, CTOS_RESPONSE, CTOS_TIME_CONFIRM, CTOS_TP_RESULT,
@@ -36,6 +37,7 @@ use crate::protocol::{
     parse_hs_player_enter, parse_join_game, parse_time_limit, parse_type_change,
 };
 use crate::record;
+use crate::side_plans::{SidePlans, Siding};
 use crate::yrp;
 
 pub const OK: i32 = 0;
@@ -78,6 +80,10 @@ pub struct DuelRecord {
     pub chat: Vec<Value>,
     /// File name of the session's frame log (`<record>.stream.jsonl.gz`).
     pub stream: Option<String>,
+    /// Each duel's result and the opponent's cards it revealed.
+    pub match_memory: MatchMemory,
+    /// One entry per siding with `ClientConfig::side_plans`: the recognised opponent, the expected seat, the swaps.
+    pub siding: Vec<Value>,
 }
 
 impl DuelRecord {
@@ -105,7 +111,11 @@ impl DuelRecord {
             "turns": self.turns,
             "games": self.games,
             "chat": self.chat,
+            "match_memory": self.match_memory.to_json(),
         });
+        if !self.siding.is_empty() {
+            v["siding"] = json!(self.siding);
+        }
         if let Some(s) = &self.stream {
             v["stream"] = json!(s);
         }
@@ -294,6 +304,8 @@ pub struct ClientConfig {
     /// is then silent until the opponent is done changing theirs (Multirole: 185 s in a match made by its match
     /// service, no limit in other rooms). Ends at the next duel's `MSG_START`.
     pub side_timeout: Duration,
+    /// Learned plans for the duels after the first; `None`: the same deck goes out again.
+    pub side_plans: Option<SidePlans>,
     pub record_dir: PathBuf,
     /// Write `<record>.stream.jsonl.gz` (the Python client's frame log: the header plus `{t, dir, proto, hex}`),
     /// which the audit scripts read.
@@ -324,6 +336,7 @@ impl Default for ClientConfig {
             lobby_timeout: None,
             clock_cap: None,
             side_timeout: Duration::from_secs(300),
+            side_plans: None,
             record_dir: PathBuf::from(DEFAULT_RECORD_DIR),
             stream_record: false,
             create: None,
@@ -376,6 +389,9 @@ pub struct ClientSession<'e> {
     main: Vec<u32>,
     extra: Vec<u32>,
     side: Vec<u32>,
+    /// The deck as registered; `main` and `side` change when we side.
+    registered: Deck,
+    siding: Option<Siding>,
     agent: SeatAgent,
     sock: Option<TcpStream>,
     reader: FrameReader,
@@ -448,6 +464,8 @@ impl<'e> ClientSession<'e> {
             engine,
             cards,
             cfg: cfg.clone(),
+            registered: Deck { main: main.clone(), extra: extra.clone(), side: side.clone() },
+            siding: None,
             main,
             extra,
             side,
@@ -672,8 +690,8 @@ impl<'e> ClientSession<'e> {
         // line, which is what a reread of a crashed log needs (plan §8.1, B2-4).
         let mut gz = GzEncoder::new(f, Compression::new(6));
         let head = json!({
-            "server": self.record.server, "name": self.cfg.name, "main": self.main, "extra": self.extra,
-            "side": self.side, "pro_version": self.cfg.proto.pro_version,
+            "server": self.record.server, "name": self.cfg.name, "main": self.registered.main,
+            "extra": self.registered.extra, "side": self.registered.side, "pro_version": self.cfg.proto.pro_version,
             "client_version": [
                 self.cfg.proto.client_version.0, self.cfg.proto.client_version.1,
                 self.cfg.proto.client_version.2, self.cfg.proto.client_version.3,
@@ -986,6 +1004,7 @@ impl<'e> ClientSession<'e> {
                                     DuelView::Stream(v)
                                 }
                             });
+                            self.record.match_memory.note(&f.payload, None);
                             if let SeatAgent::Stream(a) = &mut self.agent {
                                 if let Err(e) = a.begin(seat, &self.main, &self.extra, &f.payload) {
                                     self.alert(&e);
@@ -1022,6 +1041,8 @@ impl<'e> ClientSession<'e> {
                             ));
                             return TIMEOUT;
                         }
+                        let state = self.view.as_ref().and_then(|v| v.stream()).map(|v| &v.state);
+                        self.record.match_memory.note(&f.payload, state);
                         if let Err(e) = self.agent_fed(&f.payload) {
                             self.alert(&e);
                             return TIMEOUT;
@@ -1125,7 +1146,10 @@ impl<'e> ClientSession<'e> {
                         }
                     }
                     STOC_SELECT_TP => {
-                        let first = self.agent.go_first();
+                        let first = match (&self.cfg.side_plans, &self.siding) {
+                            (Some(plans), Some(siding)) => plans.go_first(&self.registered, siding),
+                            _ => self.agent.go_first(),
+                        };
                         self.record.going_first = Some(first);
                         if let Err(e) = self.send(CTOS_TP_RESULT, &pack_tp_choice(first)) {
                             self.alert(&e);
@@ -1159,6 +1183,12 @@ impl<'e> ClientSession<'e> {
                         Err(_) => continue,
                     },
                     STOC_CHANGE_SIDE => {
+                        if let Some(plans) = &self.cfg.side_plans {
+                            let s = plans.side(&self.registered, &self.record.match_memory);
+                            self.record.siding.push(s.to_json());
+                            (self.main, self.side) = (s.main.clone(), s.side.clone());
+                            self.siding = Some(s);
+                        }
                         if let Err(e) =
                             self.send(CTOS_UPDATE_DECK, &pack_update_deck(&self.main, &self.extra, &self.side))
                         {

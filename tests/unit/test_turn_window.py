@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 from decklight.rl.ppo import SlotStore, window_gae
 
@@ -247,3 +248,17 @@ def test_turn_window_validation():
         with pytest.raises(SystemExit) as e:
             tr.validate_turn_window(bad, ap)
         assert e.value.code == 2
+
+
+def test_boundary_values_read_the_store_slots():
+    """Boundary slots are store ids, not rows of the iteration's batch, and need not be in that batch."""
+    store = SlotStore(8, {"global": np.zeros((1, 24), np.float32)})
+    store.obs["global"][:, 0] = np.arange(8)
+
+    class Net:
+        def forward_value(self, b):
+            return None, b["global"][:, 0]
+
+    bound = [[(6, 1.0), (-1, 1.0)], [(3, -1.0)]]
+    got = _train_rl_mod().turn_boundary_values(store, bound, Net(), ["global"], torch.device("cpu"))
+    assert got == {3: 3.0, 6: 6.0}
