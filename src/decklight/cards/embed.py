@@ -154,8 +154,9 @@ def append_card_embeddings(base: str | Path, out: str | Path, dim: int = 512,
                             batch: int = 32, encode=None) -> Path:
     """Embed the codes missing from `base` and write the merged npz to `out` (same schema as `build`).
 
-    Base rows are kept verbatim (same order, same values); new codes are appended sorted. When
-    nothing is missing, `out` is still written (a copy of `base`). `encode` maps unique new texts
+    Base rows keep their values and all rows are written in ascending code order, because the model finds a
+    code by binary search (`CardText`); the stock file has one break in that order, which hides 58 codes. When
+    nothing is missing, `out` is still written. `encode` maps unique new texts
     to fp16 vectors (default: the Qwen model; tests pass a fake so no model ever loads on laptop).
     """
     import time as _time
@@ -207,8 +208,10 @@ def append_card_embeddings(base: str | Path, out: str | Path, dim: int = 512,
         n_eff = np.concatenate([n_eff, n_new_eff])
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(out, codes=np.array(base_codes + missing, dtype=np.int64), card=card,
-                        effects=eff, n_effects=n_eff, model=MODEL, dim=dim)
+    codes = np.array(base_codes + missing, dtype=np.int64)
+    order = np.argsort(codes, kind="stable")
+    np.savez_compressed(out, codes=codes[order], card=card[order], effects=eff[order], n_effects=n_eff[order],
+                        model=MODEL, dim=dim)
     print(f"merged {base} + {n_new} cards -> {out} ({_time.time() - t0:.0f}s)", flush=True)
     return out
 
