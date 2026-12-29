@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -168,8 +169,6 @@ def _game(i: int, dags: bool = False, empty: bool = False) -> dict:
 
 
 def test_log_game_records_samples_and_skips(tmp_path):
-    import numpy as np
-
     tr = _load("train_rl")
     games = [_game(i) for i in range(10)] + [_game(10, dags=True), _game(11, empty=True)]
     n = tr.log_game_records(games, tmp_path, 3, 4, np.random.default_rng(0))
@@ -502,6 +501,38 @@ def test_export_snapshot_layout(tmp_path, monkeypatch):
     assert all(not k.startswith(("value_head.", "q_head.")) for k in pol)
     assert any(k.startswith("value_head.") for k in val)
     assert pol["trunk.weight"].dtype == torch.float16
+
+
+@pytest.mark.parametrize(("init_obs", "value_obs"), [(True, False), (False, True), (False, False)])
+def test_export_loads_when_bases_differ_in_history_kind(tmp_path, monkeypatch, init_obs, value_obs):
+    """The trained trunk is --init's: an observable-history policy next to the full-history value_p2 must still load
+    (it failed with `Unexpected key "hist_observable"`), through the real loaders and strict state-dict loads."""
+    from decklight.eval.value import ValueNet
+    from decklight.model.policy_v3 import make_policy
+    from decklight.search import product
+
+    ft = _load("finetune_deck")
+    rng = np.random.default_rng(0)
+    emb = tmp_path / "emb.npz"
+    np.savez(emb, codes=np.arange(1, 4), card=rng.normal(size=(3, 8)).astype(np.float32),
+             effects=rng.normal(size=(3, 2, 8)).astype(np.float32), n_effects=np.ones(3, np.int64))
+    monkeypatch.setattr(product, "PRODUCT_EMB", emb)
+
+    def base(name: str, observable: bool, value: bool) -> tuple[Path, dict]:
+        arch = {"d": 16, "layers": 1, "heads": 2, "observable_history": observable}
+        state = make_policy(emb, arch, value=value).state_dict()
+        d = tmp_path / name
+        d.mkdir()
+        torch.save(state, d / "best.pt")
+        (d / "metrics.jsonl").write_text(json.dumps({"args": {**arch, **({"value": True} if value else {})}}) + "\n")
+        return d / "best.pt", state
+
+    init, trunk = base("init", init_obs, False)
+    value_init, value = base("value_init", value_obs, True)
+    head = {k: v for k, v in value.items() if k.startswith("value_head.")}
+    trained = {k: v + 0.5 if v.is_floating_point() else v for k, v in {**trunk, **head}.items()}
+    _, value_pt = ft.export(trained, tmp_path / "out", init, value_init)
+    assert ValueNet(value_pt, emb).model.observable == init_obs
 
 
 # --- Part C: ft_select ---

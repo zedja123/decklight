@@ -25,6 +25,9 @@ FORMAT = "decklight.match/1"
 ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_PATH = ROOT / "docs" / "design" / "schemas" / "match-record-v1.json"
 DERIVED = ("events", "annotations", "transcript")
+WIN_SURRENDERED, WIN_CONNECTION_LOST = 0, 4  # MSG_WIN reasons (Multirole `YGOPro/Constants.hpp`)
+# The server's other verdicts on a duel the core never finished: neither a surrender nor a disconnect.
+SERVER_VERDICTS = {3: "time limit", 5: "invalid response", 6: "server error"}
 
 
 def uuid7(ms: int | None = None) -> str:
@@ -193,7 +196,9 @@ def check(rec: dict, engine: Engine) -> list[str]:
     except Exception as e:  # noqa: BLE001 - every failure is a rejection reason, reported, never raised
         return [f"replay failed: {type(e).__name__}: {e}"]
     res = rec["result"]
-    finished = not (res.get("surrendered") or res.get("disconnected"))
+    finished = not (
+        res.get("surrendered") or res.get("disconnected") or res.get("reason") in SERVER_VERDICTS
+    )
     want = res["winner"]
     got = duel.winner if duel.winner in (0, 1) else None
     if finished and got != want:

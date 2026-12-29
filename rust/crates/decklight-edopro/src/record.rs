@@ -17,7 +17,7 @@ use crate::inverse;
 
 pub use decklight_record::{
     FORMAT, RecordEnv, RecordGame, ResponseRec, deck_hash, end_of, engine_info, game_key, save_gz, seed_words,
-    sha256_hex,
+    server_verdict, sha256_hex,
 };
 
 /// A finished base record and the file it belongs to, handed to the caller that can complete v2
@@ -209,7 +209,9 @@ pub fn check_record(engine: &Engine, rec: &Value) -> Vec<String> {
         Err(e) => return vec![format!("replay failed: {e}")],
     };
     let res = &rec["result"];
-    let finished = !(res["surrendered"].as_bool().unwrap_or(false) || res["disconnected"].as_bool().unwrap_or(false));
+    let finished = !(res["surrendered"].as_bool().unwrap_or(false)
+        || res["disconnected"].as_bool().unwrap_or(false)
+        || res["reason"].as_i64().and_then(server_verdict).is_some());
     let want = res["winner"].as_i64();
     let got = out.winner.map(|w| w as i64);
     let mut problems = Vec::new();

@@ -6,8 +6,9 @@
 Runs scripts/train/train_rl.py with --init data/cache/forge_r1/best.pt, --value-init data/cache/value_p2/best.pt,
 --focus-deck/--focus-share (train_rl.py), --eval-every huge (no periodic general evals) and --no-ygoagent
 unless --ygoagent is passed. Writes, fp16 weights-only, in the product's layout (policy + value_p2):
-<out>/policy/best.pt (policy, no value head) and <out>/value/best.pt (trunk + trained value head), each with its
-base's metrics.jsonl (the loaders read the architecture from it), plus <out>/FINETUNE.json; prints the play commands.
+<out>/policy/best.pt (policy, no value head) and <out>/value/best.pt (trunk + trained value head), each with a
+metrics.jsonl from --init, whose trunk both carry (the loaders read the architecture from it), plus
+<out>/FINETUNE.json; prints the play commands.
 
 Invariants (exit non-zero with a clear message): the deck file does not parse; train_rl failed; last.pt is
 missing; the policy weights equal the base's exactly (nothing trained); the value head equals value_p2's exactly; either
@@ -92,18 +93,23 @@ def export(full_state: dict, dest_dir: Path, init: Path, value_init: Path,
     """Export one fp16 full state into the product layout under dest_dir.
 
     Writes dest_dir/policy/best.pt (policy, no value/q heads) and dest_dir/value/best.pt
-    (trunk + trained value head), each with its base's metrics.jsonl, then runs
-    check_invariants + check_loads. Returns (policy_pt, value_pt).
+    (trunk + trained value head), then runs check_invariants + check_loads.
+    Both metrics.jsonl describe `init`: train_rl builds the net from it and takes only
+    the head's weights from `value_init`, which may have another history kind.
+    Returns (policy_pt, value_pt).
     """
+    from decklight.eval.bc_policy import _run_args
+
     full = {k: v.half() if torch.is_tensor(v) and v.is_floating_point() else v
             for k, v in full_state.items()}
     policy_pt, value_pt = dest_dir / "policy" / "best.pt", dest_dir / "value" / "best.pt"
-    for pt, base in ((policy_pt, init), (value_pt, value_init)):
-        m = base.parent / "metrics.jsonl"
-        if not m.is_file():
-            fail(f"{m} missing: {pt} would load with the wrong architecture")
+    m = init.parent / "metrics.jsonl"
+    if not m.is_file():
+        fail(f"{m} missing: {policy_pt} and {value_pt} would load with the wrong architecture")
+    for pt in (policy_pt, value_pt):
         pt.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(m, pt.parent / "metrics.jsonl")
+    shutil.copyfile(m, policy_pt.parent / "metrics.jsonl")
+    (value_pt.parent / "metrics.jsonl").write_text(json.dumps({"args": {**_run_args(init), "value": True}}) + "\n")
     torch.save({k: v for k, v in full.items() if not k.startswith(("value_head.", "q_head."))}, policy_pt)
     torch.save(full, value_pt)
     check_invariants(value_pt, init, value_init, value_only)
@@ -200,6 +206,10 @@ def main() -> None:
     ap.add_argument("--extra-cards", default=None,
                     help="custom card dirs (os.pathsep-separated) for the bundle; "
                          "default: today's YGO_EXTRA_CARDS fallback")
+    ap.add_argument("--resume", type=Path, default=None,
+                      help="continue from a previous rl/ dir (with last.pt) or a .pt checkpoint")
+    ap.add_argument("--resume-iter", type=int, default=1,
+                      help="starting iteration when --resume points to a standalone .pt (must be > 0)")
     args, extra = ap.parse_known_args()
     if extra and extra[0] == "--":
         extra = extra[1:]
@@ -220,6 +230,27 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     rl_out.mkdir(parents=True, exist_ok=True)
 
+    resume_dir: Path | None = None
+    if args.resume is not None:
+        if not args.resume.exists():
+            fail(f"--resume {args.resume} missing")
+        if args.resume.is_dir():
+            if not (args.resume / "last.pt").is_file():
+                fail(f"--resume {args.resume}: no last.pt")
+            resume_dir = args.resume
+        elif args.resume.suffix == ".pt":
+            raw = torch.load(args.resume, map_location="cpu", weights_only=False)
+            if isinstance(raw, dict) and "model" in raw and "opt" in raw and int(raw.get("iter", 0)) > 0:
+                resume_dir = args.resume.parent
+            else:
+                fail(
+                    f"--resume {args.resume}: standalone .pt lacks optimizer state ('opt') and 'iter' "
+                    f"required by train_rl.py --resume; pass an rl/ directory with last.pt or "
+                    f"use --init instead"
+                )
+        else:
+            fail(f"--resume {args.resume}: expected a directory with last.pt or a .pt file")
+
     cmd = [sys.executable, str(ROOT / "scripts/train/train_rl.py"),
            "--init", str(args.init), "--value-init", str(args.value_init),
            "--focus-deck", *[str(p) for p in args.deck], "--focus-share", str(args.share),
@@ -231,6 +262,8 @@ def main() -> None:
         cmd.append("--no-ygoagent")
     if args.snap_every > 0:
         cmd += ["--save-every", str(args.snap_every)]
+    if resume_dir is not None:
+        cmd += ["--resume", str(resume_dir)]
     cmd += extra
     print(f"[finetune] {' '.join(cmd)}", flush=True)
     r = subprocess.run(cmd, check=False)
@@ -241,8 +274,8 @@ def main() -> None:
     if not last_pt.is_file():
         fail(f"{last_pt} missing (train_rl wrote no checkpoint)")
     # Two files like the product (policy + value_p2): BCPolicy loads strictly without the value head, ValueNet with it.
-    # Each dir gets its base's metrics.jsonl: the loaders take the architecture from <ckpt dir>/metrics.jsonl
-    # (bc_policy._run_args; a missing file silently means default args, value_p2's adds `value: true`).
+    # Each dir gets --init's architecture record: the loaders take it from <ckpt dir>/metrics.jsonl
+    # (bc_policy._run_args; a missing file silently means default args), the value's adds `value: true`.
     policy_pt, value_pt = export(load_state(last_pt), out, args.init, args.value_init)
 
     snapshots: list[dict] = []

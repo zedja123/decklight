@@ -117,12 +117,215 @@ def _autocast(dev: torch.device, prec: str):
     return contextlib.nullcontext()
 
 
+def _as_cpu_tensor(arr) -> torch.Tensor:
+    if isinstance(arr, torch.Tensor):
+        return arr.detach().cpu()
+    return torch.as_tensor(arr)
+
+
+def _compact_upload_dtype(t: torch.Tensor, precision: str) -> torch.Tensor:
+    """Reduce PCIe bandwidth by casting floating obs/tensors to bf16/fp16 when safe."""
+    if t.dtype == torch.float32 and precision == "bf16":
+        return t.to(torch.bfloat16)
+    if t.dtype == torch.float32 and precision == "fp16":
+        return t.to(torch.float16)
+    if t.dtype == torch.int64 and t.numel() > 0:
+        mn, mx = int(t.min().item()), int(t.max().item())
+        if -(1 << 31) <= mn and mx <= (1 << 31) - 1:
+            return t.to(torch.int32)
+    return t
+
+
+class H2DStagingCache:
+    """Bounded pinned CPU staging buffers + optional dedicated H2D transfer stream."""
+
+    def __init__(
+        self,
+        dev: torch.device,
+        precision: str = "bf16",
+        max_pin_bytes: int = 2 * 1024**3,  # 2 GiB cap on pinned staging RAM
+    ) -> None:
+        self.dev = dev
+        self.precision = precision
+        self.use_cuda = dev.type == "cuda"
+        self.max_pin_bytes = max_pin_bytes
+        self.h2d_stream = torch.cuda.Stream(dev) if self.use_cuda else None
+        self._pin_bufs: dict[tuple[str, tuple[int, ...], torch.dtype], torch.Tensor] = {}
+        self._pin_bytes = 0
+        self._idx_pin: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+
+    def _bucket_n(self, n: int) -> int:
+        # Round up to powers/multiples to avoid per-iteration shape churn
+        if n <= 1024:
+            return 1024
+        return ((n + 4095) // 4096) * 4096
+
+    def _evict_if_needed(self, incoming_bytes: int) -> None:
+        while self._pin_bufs and (self._pin_bytes + incoming_bytes > self.max_pin_bytes):
+            oldest_key = next(iter(self._pin_bufs))
+            buf = self._pin_bufs.pop(oldest_key)
+            self._pin_bytes -= buf.numel() * buf.element_size()
+
+    def _get_pin_buffer(self, key: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor | None:
+        if not self.use_cuda:
+            return None
+        n_bkt = self._bucket_n(shape[0]) if shape else 0
+        bkt_shape = (n_bkt,) + shape[1:] if shape else shape
+        sig = (key, bkt_shape, dtype)
+        buf = self._pin_bufs.pop(sig, None)
+        if buf is not None:
+            # Re-insert at end (LRU)
+            self._pin_bufs[sig] = buf
+            return buf
+        elem = torch.empty((), dtype=dtype).element_size()
+        need = (n_bkt * int(np.prod(shape[1:], dtype=np.int64)) if shape else 1) * elem
+        if need > self.max_pin_bytes:
+            return None
+        self._evict_if_needed(need)
+        try:
+            buf = torch.empty(bkt_shape, dtype=dtype, pin_memory=True)
+        except RuntimeError:
+            # Fallback if host shm/pinned allocation fails
+            self.clear()
+            return None
+        self._pin_bufs[sig] = buf
+        self._pin_bytes += buf.numel() * buf.element_size()
+        return buf
+
+    def clear(self) -> None:
+        self._pin_bufs.clear()
+        self._idx_pin.clear()
+        self._pin_bytes = 0
+
+    def _to_cpu_tensor(self, arr_or_tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+        if isinstance(arr_or_tensor, torch.Tensor):
+            t = arr_or_tensor.detach()
+            if dtype is not None and t.dtype != dtype:
+                t = t.to(dtype)
+            return t
+        if hasattr(arr_or_tensor, "__array__"):
+            t = torch.from_numpy(np.ascontiguousarray(np.asarray(arr_or_tensor)))
+        else:
+            t = torch.as_tensor(arr_or_tensor)
+        if dtype is not None and t.dtype != dtype:
+            t = t.to(dtype)
+        return t
+
+    def _gather_single(self, key: str, src, slots: np.ndarray, compact_float: bool = False) -> torch.Tensor:
+        slots_np = np.asarray(slots, dtype=np.int64)
+        n = int(slots_np.shape[0])
+
+        if isinstance(src, torch.Tensor) and src.device.type == "cuda":
+            idx_dev = torch.as_tensor(slots_np, device=src.device, dtype=torch.long)
+            out = src.index_select(0, idx_dev)
+            if compact_float:
+                out = _compact_upload_dtype(out, self.precision)
+            if self.use_cuda and self.h2d_stream is not None and src.device != self.dev:
+                with torch.cuda.stream(self.h2d_stream):
+                    out = out.to(self.dev, non_blocking=True)
+            else:
+                out = out.to(self.dev, non_blocking=True)
+            return out
+
+        src_t = self._to_cpu_tensor(src)
+        gathered = src_t[slots_np] if n > 0 else src_t[:0]
+        if compact_float:
+            gathered = _compact_upload_dtype(gathered, self.precision)
+
+        if not self.use_cuda:
+            return gathered.to(self.dev)
+
+        pin = self._get_pin_buffer(key, tuple(gathered.shape), gathered.dtype)
+        stream = self.h2d_stream or torch.cuda.current_stream(self.dev)
+        with torch.cuda.stream(stream):
+            if pin is not None and n > 0:
+                pin[:n].copy_(gathered)
+                out = torch.empty(gathered.shape, dtype=gathered.dtype, device=self.dev)
+                out.copy_(pin[:n], non_blocking=True)
+            else:
+                out = gathered.to(self.dev, non_blocking=True)
+        torch.cuda.current_stream(self.dev).wait_stream(stream)
+        return out
+
+    def gather_to_device(
+        self,
+        data,
+        slots,
+        compact_float: bool = False,
+        keys: tuple[str, ...] | list[str] | None = None,
+    ):
+        slots_np = np.asarray(slots, dtype=np.int64)
+        if isinstance(data, dict):
+            out = {}
+            iter_keys = keys if keys is not None else data.keys()
+            for k in iter_keys:
+                out[k] = self._gather_single(f"obs_{k}", data[k], slots_np, compact_float=compact_float)
+            return out
+        return self._gather_single("gather", data, slots_np, compact_float=compact_float)
+
+    def upload_tensor(self, key: str, arr_or_tensor, compact_float: bool = False) -> torch.Tensor:
+        t = self._to_cpu_tensor(arr_or_tensor)
+        if compact_float:
+            t = _compact_upload_dtype(t, self.precision)
+        if not self.use_cuda:
+            return t.to(self.dev)
+        if t.device.type == "cuda":
+            return t.to(self.dev, non_blocking=True)
+        pin = self._get_pin_buffer(key, tuple(t.shape), t.dtype)
+        stream = self.h2d_stream or torch.cuda.current_stream(self.dev)
+        with torch.cuda.stream(stream):
+            if pin is not None and t.numel() > 0:
+                n = t.shape[0]
+                pin[:n].copy_(t)
+                out = torch.empty(t.shape, dtype=t.dtype, device=self.dev)
+                out.copy_(pin[:n], non_blocking=True)
+            else:
+                out = t.to(self.dev, non_blocking=True)
+        torch.cuda.current_stream(self.dev).wait_stream(stream)
+        return out
+
+
+def _preload_hint_to_gpu(hint: dict, dev: torch.device, precision: str, staging: H2DStagingCache) -> None:
+    """Preload hint bank/shards onto GPU when VRAM headroom allows."""
+    if dev.type != "cuda" or hint.get("_on_gpu"):
+        return
+    obs_bytes = sum(int(np.asarray(v).nbytes) for v in hint["obs"].values())
+    act_bytes = int(np.asarray(hint["act"]).nbytes)
+    eq_bytes = int(np.asarray(hint["equiv"]).nbytes) if hint.get("equiv") is not None else 0
+    total_bytes = obs_bytes + act_bytes + eq_bytes
+    free_vram, _ = torch.cuda.mem_get_info(dev)
+    # Keep at least 25% of free VRAM as headroom for model/optimizer/activations
+    if total_bytes > int(free_vram * 0.4):
+        return
+    gpu_obs = {}
+    for k, v in hint["obs"].items():
+        t = staging.upload_tensor(f"hint_obs_{k}", v, compact_float=(k not in ("action_mask",)))
+        gpu_obs[k] = t
+    hint["obs"] = gpu_obs
+    hint["act"] = staging.upload_tensor("hint_act", hint["act"])
+    if hint.get("equiv") is not None:
+        hint["equiv"] = staging.upload_tensor("hint_equiv", hint["equiv"])
+    hint["_on_gpu"] = True
+
+
 def load_net(ckpt: Path, emb: dict, a: dict, value: bool, q: bool = False) -> PolicyNet:
     net = make_policy(emb, a, dropout=0.0, value=value, q=q)
     state = torch.load(ckpt, map_location="cpu")
     state = state.get("model", state)
-    missing, unexpected = net.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in state.items()},
-                                              strict=False)  # fmt: skip
+
+    cleaned = {}
+    for k, v in state.items():
+        key = k
+        for prefix in ("module.", "policy.", "model."):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+        if not value and (key == "value_head" or key.startswith("value_head.")):
+            continue
+        if not q and (key == "q_head" or key.startswith("q_head.")):
+            continue
+        cleaned[key] = v.float() if v.is_floating_point() else v
+
+    missing, unexpected = net.load_state_dict(cleaned, strict=False)
     ok = all(k.startswith("value_head.") or (q and k.startswith("q_head.")) for k in missing)
     assert not unexpected and ok, (missing, unexpected)
     return net
@@ -159,7 +362,6 @@ def load_critic(ckpt: Path, emb: dict, a: dict, q: bool = False) -> PolicyNet:
                                   or (q and k.startswith("q_head."))
                                   for k in missing), (missing, unexpected)
     if any(k.startswith("known_emb.") for k in missing):
-        # Zero, not N(0,1): the critic then starts as exactly the init net, except hidden rows now carry their code.
         torch.nn.init.zeros_(net.known_emb.weight)
     return net
 
@@ -178,22 +380,15 @@ def policy_state(model: PolicyNet) -> dict:
 
 
 def same_deck(a, b) -> bool:
-    """Two decks are identical for --focus-deck dedup: same main + extra (order-insensitive)."""
     return tuple(sorted(a.main)) == tuple(sorted(b.main)) and tuple(sorted(a.extra)) == tuple(sorted(b.extra))
 
 
 def bind_deck_opps(pool: list, key_name: dict) -> dict[int, str]:
-    """--deck-opps binding: pool index -> net name for every pool deck whose (main, extra) is a bound list's."""
     return {j: key_name[k] for j, d in enumerate(pool)
             if (k := (tuple(sorted(d.main)), tuple(sorted(d.extra)))) in key_name}
 
 
 def focus_copies(n_other: int, share: float) -> int:
-    """Copies k of the focus deck so a uniformly drawn seat holds it with probability ≈ share.
-
-    k = round(share * n_other / (1 - share)), at least 1. Raises ValueError outside 0 < share < 1
-    or with no other decks.
-    """
     if not 0.0 < share < 1.0:
         raise ValueError(f"--focus-share must be in (0, 1), got {share}")
     if n_other <= 0:
@@ -203,21 +398,6 @@ def focus_copies(n_other: int, share: float) -> int:
 
 def apply_focus_deck(pool_train: list, g_decks: list, focus_decks, share: float,
                      learner_gauntlet: int) -> tuple[list, set[int], list, list]:
-    """Insert the focus deck(s) into the training list so a uniformly drawn seat holds one with ≈ share.
-
-    `focus_decks` is one deck or a list of them (a single deck behaves exactly as before).
-    Decks identical to any focus deck (same main + extra) are dropped first. With the default
-    overfitting rule (learner_gauntlet=0) ordinary episodes draw uniformly from [:pool_count]
-    only (VecEnv.set_pool_count; cpp/ygoenv/vecenv.cpp ordinary branch: deck0/deck1 uniform
-    over [0, pool_n)), so the k copies live in the pool region and n_other = len(pool);
-    with --learner-gauntlet 1 every episode draws uniformly over the whole list, so the
-    copies are appended at the end and n_other covers pool + gauntlet. The k focus slots are
-    filled round-robin over the focus decks so they split the share evenly; k smaller than the
-    number of focus decks raises ValueError. Returns
-    (train_decks, focus_indices into it, new_pool, new_g_decks) where the new pool
-    is the set_pool_count region and new_g_decks the gauntlet slice (both keep the
-    train_decks = pool + gauntlet layout the rest of main() assumes).
-    """
     if not isinstance(focus_decks, (list, tuple)):
         focus_decks = [focus_decks]
     focus_decks = list(focus_decks)
@@ -238,26 +418,7 @@ def apply_focus_deck(pool_train: list, g_decks: list, focus_decks, share: float,
     return new_pool + gaunt, set(range(len(pool), len(pool) + k)), new_pool, gaunt
 
 
-def load_starts_kinds(path: Path, always: bool = False) -> tuple[list, list[str] | None, list[int] | None]:
-    """A starts file -> (set_starts tuples, kind per start or None, reporting seat per start or None).
-
-    Kinds are only returned when the lines carry a `kind` field (MyCard starts) or with `always`
-    (--dags-starts2, where the per-kind stats are the point): a plain DAGS starts file then keeps the
-    run's behaviour and metrics bit-identical.
-    """
-    from decklight.rl.dags import to_set_starts
-
-    lines = [json.loads(s) for s in Path(path).read_text().splitlines() if s.strip()]
-    if not lines:
-        raise ValueError(f"no DAGS starts in {path}")
-    starts = [to_set_starts(line) for line in lines]
-    if always or any("kind" in line for line in lines):
-        return starts, [start_kind(line) for line in lines], [start_team(line) for line in lines]
-    return starts, None, None
-
-
 def starts_pair_files(path: Path) -> list[Path]:
-    """The two files of --dags-starts2: a dir holding s1.jsonl + s2.jsonl, or the pair given as "S1,S2"."""
     if Path(path).is_dir():
         files = [Path(path) / "s1.jsonl", Path(path) / "s2.jsonl"]
     else:
@@ -270,12 +431,21 @@ def starts_pair_files(path: Path) -> list[Path]:
     return files
 
 
-def load_starts_pair(path: Path) -> tuple[list, list[str], list[int], list[Path]]:
-    """--dags-starts2: S1 and S2 starts sampled 1:1 by count (n = the smaller file's size).
+def load_starts_kinds(path: Path, always: bool = False) -> tuple[list, list[str] | None, list[int] | None]:
+    from decklight.rl.dags import to_set_starts
 
-    The two kinds are interleaved (s1[0], s2[0], s1[1], ...), so the VecEnv's uniform draw over the
-    combined list gives each kind exactly half of the start episodes.
-    """
+    lines = [json.loads(s) for s in Path(path).read_text().splitlines() if s.strip()]
+    if not lines:
+        raise ValueError(f"no DAGS starts in {path}")
+    starts = [to_set_starts(line) for line in lines]
+    kinds = [start_kind(line) for line in lines]
+    teams = [start_team(line) for line in lines]
+    if always or any(k is not None for k in kinds):
+        return starts, kinds, teams
+    return starts, None, None
+
+
+def load_starts_pair(path: Path) -> tuple[list, list[str], list[int], list[Path]]:
     f1, f2 = starts_pair_files(Path(path))
     s1, k1, t1 = load_starts_kinds(f1, always=True)
     s2, k2, t2 = load_starts_kinds(f2, always=True)
@@ -299,12 +469,6 @@ def load_starts_pair(path: Path) -> tuple[list, list[str], list[int], list[Path]
 
 
 def load_hint_shards(path: Path, hist: int, known: bool, observable: bool) -> dict:
-    """--hint-shards: a BC shard dir (`decklight.model.bc_data` format) -> the hint-loss dict.
-
-    The target is train_bc's `--set-target` loss, -log(sum of softmax over the shard's `equiv` set),
-    not the hint bank's plain CE on the action. Returns {"obs" (the model's keys), "act", "equiv",
-    "rows" (shard files), "n_decisions"} and fails loud on empty / missing / misaligned shards.
-    """
     from decklight.model.bc_data import load_shards
     from decklight.rl.ppo import model_keys
 
@@ -341,7 +505,7 @@ def load_hint_shards(path: Path, hist: int, known: bool, observable: bool) -> di
         equiv = np.asarray(data["equiv"], dtype=bool)
         if equiv.shape[0] != n:
             raise ValueError(f"--hint-shards {path}: equiv has {equiv.shape[0]} rows, action has {n}")
-    else:  # old shards: equiv = one-hot of the action (train_bc's fallback)
+    else:
         equiv = np.zeros((n, actions.shape[1]), dtype=bool)
         equiv[np.arange(n), act] = True
     if not equiv[np.arange(n), act].all():
@@ -352,13 +516,14 @@ def load_hint_shards(path: Path, hist: int, known: bool, observable: bool) -> di
 
 
 def check_hint_obs(hint: dict, store: SlotStore) -> None:
-    """Fail loud when a --hint-shards obs dict does not match what the policy reads (the slot store's keys)."""
     got, want = set(hint["obs"]), set(store.obs)
     if got != want:
         raise ValueError(f"hint shards hold {sorted(got)}, the policy reads {sorted(want)} "
                          f"(missing {sorted(want - got)}, extra {sorted(got - want)})")
     for k in sorted(want):
-        a, b = np.asarray(hint["obs"][k]).shape[1:], tuple(store.obs[k].shape[1:])
+        v = hint["obs"][k]
+        a = tuple(v.shape[1:]) if isinstance(v, torch.Tensor) else np.asarray(v).shape[1:]
+        b = tuple(store.obs[k].shape[1:])
         if a != b:
             raise ValueError(f"hint shard {k} is {a} per row, the policy reads {b}")
 
@@ -376,17 +541,6 @@ def focus_log_fields(focus_traj: float, focus_traj_n: float,
                      focus_dtype_entropy: float | None = None,
                      focus_line_distinct: float | None = None,
                      focus_line_top_share: float | None = None) -> dict:
-    """The per-iteration --focus-deck metrics.jsonl fields (only logged with --focus-deck).
-
-    The seat split (went-first iff the learner seat is 0: seat 0 always moves first in
-    the C++ VecEnv) covers the same episodes as focus_wr_vs_bc; the Brier scores average
-    (p - y)^2 with p = (value + 1) / 2 (value head is Tanh in [-1, 1], PPO target returns
-    in [-1, 1]) over finished focus trajectories, draws/truncated excluded. Without the
-    extra counters (all None) the record is byte-for-byte the old three fields.
-    The diversity triple (entropy in nats of the learner's decision-type histogram over
-    finished focus trajectories; distinct first-turn line signatures; top signature share)
-    is appended the same way: all None keeps the record byte-for-byte the old fields.
-    """
     rec = {
         "focus_seat_share": round(focus_traj / max(focus_traj_n, 1), 3),
         "focus_wr_vs_bc": round(focus_bc_wins / max(focus_bc_games, 1), 3),
@@ -423,12 +577,6 @@ def focus_log_fields(focus_traj: float, focus_traj_n: float,
 
 def log_game_records(games: list[dict], out_dir: Path, it: int, k: int,
                      rng: np.random.Generator) -> int:
-    """Sample up to K finished episodes uniformly (seeded) into train_games/it-NNNN.jsonl.
-
-    Only replayable records are sampled (non-DAGS, deck indices >= 0, non-empty choices);
-    each gains the iteration number. Returns the games written (0 = nothing to log).
-    ~1-2 KB/game, so K=32 over 200 iterations is ~10 MB.
-    """
     pool = [g for g in games if not g.get("dags") and int(g.get("deck0", -1)) >= 0
             and int(g.get("deck1", -1)) >= 0 and g.get("choices")]
     if not pool or k <= 0:
@@ -445,9 +593,10 @@ def log_game_records(games: list[dict], out_dir: Path, it: int, k: int,
 class CollectTask:
     """One `col.collect(n)` in a background thread; `join` re-raises the original error, never hangs."""
 
-    def __init__(self, col: Collector, n_samples: int) -> None:
+    def __init__(self, col: Collector, n_samples: int, xfer_stream: torch.cuda.Stream | None = None) -> None:
         self.col = col
         self.n = n_samples
+        self.xfer_stream = xfer_stream
         self.finished = None
         self.stats = None
         self.elapsed = 0.0
@@ -460,13 +609,14 @@ class CollectTask:
 
     def _run(self) -> None:
         t0 = time.time()
-        # Own CUDA stream, so rollout forwards can run alongside the update's kernels on the
-        # default stream (collect syncs each forward to the host via .cpu() before using it).
         try:
             dev = getattr(self.col, "device", None)
             cuda = dev is not None and dev.type == "cuda"
-            with torch.cuda.stream(torch.cuda.Stream(dev)) if cuda else contextlib.nullcontext():
+            collect_stream = torch.cuda.Stream(dev) if cuda else None
+            with torch.cuda.stream(collect_stream) if collect_stream is not None else contextlib.nullcontext():
                 finished, stats = self.col.collect(self.n)
+            if cuda and self.xfer_stream is not None and collect_stream is not None:
+                self.xfer_stream.wait_stream(collect_stream)
         except BaseException:
             self._exc = sys.exc_info()
             return
@@ -484,18 +634,11 @@ class CollectTask:
 
 
 def sync_actor(actor: PolicyNet, model: PolicyNet) -> None:
-    """Copy fresh training weights into the rollout actor (call only with no collect running)."""
     actor.load_state_dict(model.state_dict())
     actor.eval()
 
 
 def league_snapshot(model: PolicyNet, league: League, it: int, snap_every: int, league_size: int) -> None:
-    """Every `snap_every` iterations freeze the current policy as a league opponent.
-
-    A deepcopy (same device and precision, eval mode, gradients off); the rollout
-    only calls it for logits, so the value head rides along unused. Call only when
-    no collect is running (overlap mode: the collector forwards the actor copy).
-    """
     if league_size <= 0 or it % snap_every != 0:
         return
     snap = copy.deepcopy(model).eval()
@@ -505,7 +648,6 @@ def league_snapshot(model: PolicyNet, league: League, it: int, snap_every: int, 
 
 
 def league_line(it: int, st: dict) -> str:
-    """One compact per-iteration league line (games / learner wr / sampling weight)."""
     parts = [f"{name} g={d['games']} wr={d['wr']:.3f} w={d['pfsp_w']:.3f}"
              for name, d in st.get("league", {}).items()]
     return f"[league it {it}] " + " | ".join(parts)
@@ -525,31 +667,23 @@ def priv_fail_checks(it: int, st: dict, priv_critic: bool, fail) -> None:
 
 
 def dags_fail_checks(it: int, st: dict, dags_p: float, vec, fail) -> None:
-    """DAGS fail-loud: p > 0 must produce DAGS episodes, and prefixes must mostly replay."""
     if dags_p > 0 and st.get("dags_games", 0) == 0:
         fail(f"iteration {it}: --dags-p {dags_p} but 0 DAGS episodes finished")
     bad, used = int(vec.dags_bad), int(vec.dags_used) + int(vec.dags_bad)
     if used > 0 and bad / used > 0.2:
         fail(f"iteration {it}: DAGS prefix failure rate {bad}/{used} > 0.2")
-    # combo-line starts: episodes must happen and their scripts must be played (a script whose first fingerprint never
-    # matches the rollout rows would leave P driving every "line" episode: the noise the plan avoids)
     if "line_games" in st and it >= 2:
         if st["line_games"] == 0:
             fail(f"iteration {it}: --line-starts but 0 combo-line episodes finished")
         elif st["line_followed"] == 0:
             fail(f"iteration {it}: {st['line_games']} combo-line episodes but 0 scripted opponent decisions played")
-        ended = st.get("line_completed", 0) + st.get("line_broken", 0)  # cumulative, like line_broken0
+        ended = st.get("line_completed", 0) + st.get("line_broken", 0)
         if ended >= 20 and st.get("line_broken0", 0) > 0.05 * ended:
             fail(f"iteration {it}: {st['line_broken0']}/{ended} combo-line scripts mismatched at their first decision "
                  f"(before our bot acted): fingerprint/replay bug")
 
 
 def validate_hint_flags(args: argparse.Namespace, fail) -> None:
-    """Fail loud on bad --hint-bank/--hint-shards/--hint-coef combos (`fail` = train_rl's exit-3 writer).
-
-    One hint source: the searched-success bank or the human BC shards. --hint-start-bonus reads the
-    bank's start ids, so it needs the bank.
-    """
     if args.hint_bank is not None and args.hint_shards is not None:
         fail("--hint-bank and --hint-shards are mutually exclusive (one hint source)")
     if (args.hint_coef > 0 or args.hint_start_bonus > 0) and args.hint_bank is None \
@@ -564,7 +698,6 @@ def validate_hint_flags(args: argparse.Namespace, fail) -> None:
 
 
 def start_kind_fail_checks(it: int, st: dict, start_kinds: list[str] | None, dags_p: float, fail) -> None:
-    """--dags-starts2 / MyCard starts fail-loud: every configured start kind must produce episodes."""
     if start_kinds is None or dags_p < 0.1 or it < 2:
         return
     for kind in sorted({k for k in start_kinds if k}):
@@ -574,7 +707,6 @@ def start_kind_fail_checks(it: int, st: dict, start_kinds: list[str] | None, dag
 
 
 def ga_fail_checks(it: int, st: dict, learner_gauntlet: int, ga_share: float, fail) -> None:
-    """Overfitting-rule fail-loud: the learner never pilots gauntlet decks."""
     if int(learner_gauntlet) != 0:
         return
     if int(st.get("learner_ga", 0)) > 0:
@@ -586,13 +718,6 @@ def ga_fail_checks(it: int, st: dict, learner_gauntlet: int, ga_share: float, fa
 
 def gae_batch(store: SlotStore, finished: list, lam: float, shape_opp: float = 0.0,
               stats: dict | None = None, step_rewards: list[np.ndarray] | None = None):
-    """GAE per finished seat trajectory. Returns (slots, adv, ret, adv_n).
-
-    `shape_opp > 0` adds potential-based shaping rewards from Phi(obs) (columns
-    14/15/16 of the stored global obs) and puts `shape_mean_abs` into `stats`.
-    `step_rewards` (one array per finished trajectory, `--repeat-cost`) is added to
-    the per-step rewards before GAE; None (default) is today's path, bit-identical.
-    """
     if step_rewards is not None and len(step_rewards) != len(finished):
         raise ValueError(f"{len(finished)} trajectories but {len(step_rewards)} step-reward arrays")
     slots = np.concatenate([np.array(s, np.int64) for s, _ in finished])
@@ -606,7 +731,7 @@ def gae_batch(store: SlotStore, finished: list, lam: float, shape_opp: float = 0
             sr = np.empty_like(phi)
             if len(phi) > 1:
                 sr[:-1] = phi[1:] - phi[:-1]
-            sr[-1] = -phi[-1]  # Phi(terminal) = 0
+            sr[-1] = -phi[-1]
             shape_abs += float(np.abs(phi).sum())
             shape_n += len(phi)
         if step_rewards is not None:
@@ -626,14 +751,6 @@ def gae_batch(store: SlotStore, finished: list, lam: float, shape_opp: float = 0
 
 def repeat_rewards_batch(store: SlotStore, finished: list, cost: float,
                          stats: dict | None = None) -> list[np.ndarray]:
-    """`--repeat-cost`: one step-reward array per finished trajectory (`rl.ppo.repeat_step_rewards`).
-
-    The keys come from the stored obs, hashed with `eval.loopguard.state_key` (the key the loop guard of every eval,
-    the app and live play uses): its non-history keys are rebuilt per decision. Done once per iteration, so
-    the penalty arrays can go into both the plain and the turn-window GAE. `stats` gets
-    `repeat_share` (penalized decisions / learner decisions) and `repeat_traj_share` (trajectories with
-    at least one penalized decision). Raises ValueError when the store lacks a non-history key.
-    """
     missing = [k for k in STATE_KEYS if k not in store.obs]
     if missing:
         raise ValueError(f"the slot store has no {missing} (holds {sorted(store.obs)}); "
@@ -662,7 +779,6 @@ CONC_KEYS = ("cards", "card_mask", "global", "chain", "chain_mask", "history", "
 
 
 def load_conc_net(d: Path, emb: Path, device: torch.device):
-    """`--conc-shape`: the concession model v2 (train_concession.py best.pt + metrics.jsonl), eval mode."""
     from decklight.model.concession import load_concession
 
     cargs = json.loads((d / "metrics.jsonl").read_text().splitlines()[0])["args"]
@@ -670,21 +786,21 @@ def load_conc_net(d: Path, emb: Path, device: torch.device):
 
 
 def conc_potential(store: SlotStore, slots: np.ndarray, net, dev: torch.device,
-                   batch: int = 1024) -> np.ndarray:
-    """Phi = P(other seat concedes this turn) - P(this seat concedes this turn), picker's own view, per slot.
-
-    The picker's view is the stored obs (the policy's own input), the view the bot-game check validated
-    (NOTEBOOK 2026-11-20 07:25: P(opp concedes this turn) >= 0.5 -> 80% wins; +8.6 pp within value deciles).
-    Raises RuntimeError on non-finite output.
-    """
+                   batch: int = 1024, obs_gpu: dict[str, torch.Tensor] | None = None,
+                   staging: H2DStagingCache | None = None) -> np.ndarray:
     from decklight.model.concession import HEADS, concession_logits
 
     i_self, i_other = HEADS.index("self_turn"), HEADS.index("other_turn")
     out = np.empty(len(slots), np.float32)
+    staging = staging or H2DStagingCache(dev)
     with torch.no_grad():
         for i in range(0, len(slots), batch):
             sel = slots[i:i + batch]
-            b = {k: torch.from_numpy(np.ascontiguousarray(store.obs[k][sel])).to(dev) for k in CONC_KEYS}
+            if obs_gpu is not None and all(k in obs_gpu for k in CONC_KEYS):
+                sel_t = torch.as_tensor(sel, dtype=torch.long, device=dev)
+                b = {k: obs_gpu[k].index_select(0, sel_t) for k in CONC_KEYS}
+            else:
+                b = staging.gather_to_device(store.obs, sel, keys=CONC_KEYS)
             p = torch.sigmoid(concession_logits(net, b).float()).cpu().numpy()
             out[i:i + len(sel)] = p[:, i_other] - p[:, i_self]
     if not np.isfinite(out).all():
@@ -693,17 +809,13 @@ def conc_potential(store: SlotStore, slots: np.ndarray, net, dev: torch.device,
 
 
 def conc_rewards_batch(store: SlotStore, finished: list, net, coef: float, dev: torch.device,
-                       stats: dict | None = None) -> list[np.ndarray]:
-    """`--conc-shape`: one potential-shaping step-reward array per finished trajectory (`potential_step_rewards`).
-
-    One batched pass over every slot of the finished trajectories. `stats` gets conc_phi_mean (all decisions),
-    conc_phi_first (each trajectory's first decision), conc_sr_abs (mean |step reward|) and conc_phi_t<n> for turns 1-3.
-    """
+                       stats: dict | None = None, obs_gpu: dict[str, torch.Tensor] | None = None,
+                       staging: H2DStagingCache | None = None) -> list[np.ndarray]:
     lens = [len(s) for s, _ in finished]
     if not finished:
         return []
     allslots = np.concatenate([np.array(s, np.int64) for s, _ in finished])
-    phi = conc_potential(store, allslots, net, dev)
+    phi = conc_potential(store, allslots, net, dev, obs_gpu=obs_gpu, staging=staging)
     out, k = [], 0
     for n in lens:
         out.append(potential_step_rewards(phi[k:k + n], coef))
@@ -721,7 +833,6 @@ def conc_rewards_batch(store: SlotStore, finished: list, net, coef: float, dev: 
 
 
 def add_step_rewards(a: list[np.ndarray] | None, b: list[np.ndarray] | None) -> list[np.ndarray] | None:
-    """Sum two per-trajectory step-reward lists (either may be None)."""
     if a is None or b is None:
         return a if b is None else b
     if len(a) != len(b):
@@ -730,11 +841,6 @@ def add_step_rewards(a: list[np.ndarray] | None, b: list[np.ndarray] | None) -> 
 
 
 def load_human_value(path: Path, emb: Path, device: torch.device):
-    """`--turn-value`: the human value net (the internal human-value module), eval mode.
-
-    Loaded through importlib like the internal AWR-weights module, so neither script owns
-    the architecture/checkpoint glue.
-    """
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
@@ -747,15 +853,6 @@ def load_human_value(path: Path, emb: Path, device: torch.device):
 def per_turn_targets(values: np.ndarray, turns: np.ndarray, lo: int, hi: int,
                      terminals: list, lam: float,
                      step_rewards: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """One trajectory's per-turn segments: (idx, adv, ret) over turns lo..hi.
-
-    Each turn t is its own GAE segment (`window_gae` with lo = hi = t): the decisions of
-    turn t get `terminals[t - lo]` as their return (the human value at the first decision
-    past t, sign-flipped by the caller, or the episode reward when the game ended during t).
-    Turns with no decision are skipped; the parts are concatenated in turn order. With
-    lo == hi this is exactly `window_gae(values, turns, lo, lo, terminals[0], lam)`.
-    `step_rewards` (one per trajectory decision) goes to every segment's `window_gae`.
-    """
     if len(terminals) != hi - lo + 1:
         raise ValueError(f"{len(terminals)} terminals for turns {lo}..{hi}")
     idxs, advs, rets = [], [], []
@@ -773,23 +870,23 @@ def per_turn_targets(values: np.ndarray, turns: np.ndarray, lo: int, hi: int,
 
 
 def turn_boundary_values(store: SlotStore, fin_bound: list, net, keys: list[str],
-                         dev: torch.device, batch: int = 1024) -> dict[int, float]:
-    """Human value (picker's side, [-1, 1]) of every turn-window boundary slot, keyed by slot.
-
-    `fin_bound` holds one list of (boundary slot, sign) per turn and finished trajectory;
-    every boundary slot of every turn is scored once. One batched pass over the unique
-    slots; raises RuntimeError on non-finite output (the terminal of a windowed GAE would
-    otherwise poison the batch).
-    """
+                         dev: torch.device, batch: int = 1024,
+                         obs_gpu: dict[str, torch.Tensor] | None = None,
+                         staging: H2DStagingCache | None = None) -> dict[int, float]:
     bs = np.array([int(b) for entry in fin_bound for b, _ in entry if int(b) >= 0], np.int64)
     if not len(bs):
         return {}
     uniq = np.unique(bs)
     out = np.empty(len(uniq), np.float32)
+    staging = staging or H2DStagingCache(dev)
     with torch.no_grad():
         for i in range(0, len(uniq), batch):
             sel = uniq[i:i + batch]
-            b = {k: torch.from_numpy(np.ascontiguousarray(store.obs[k][sel])).to(dev) for k in keys}
+            if obs_gpu is not None and all(k in obs_gpu for k in keys):
+                sel_t = torch.as_tensor(sel, dtype=torch.long, device=dev)
+                b = {k: obs_gpu[k].index_select(0, sel_t) for k in keys}
+            else:
+                b = staging.gather_to_device(store.obs, sel, keys=keys)
             out[i:i + len(sel)] = net.forward_value(b)[1].float().cpu().numpy()
     if not np.isfinite(out).all():
         raise RuntimeError(f"{int((~np.isfinite(out)).sum())} non-finite human values on "
@@ -800,17 +897,6 @@ def turn_boundary_values(store: SlotStore, fin_bound: list, net, keys: list[str]
 def turn_window_batch(store: SlotStore, finished: list, fin_bound: list, vb: dict[int, float],
                       lam: float, lo: int, hi: int, stats: dict | None = None,
                       step_rewards: list[np.ndarray] | None = None):
-    """GAE over each trajectory's turns lo..hi, one segment per turn (returns slots, adv, ret, adv_n).
-
-    Only the decisions inside the window are trained, and each turn t is its own segment:
-    its return is the human value of the position at the first decision past t
-    (`fin_bound`: one (boundary slot, sign) per turn, from rollout.Collector; sign flips
-    the value when that decision is the other seat's), or the episode reward when the game
-    ended during t. `vb` maps boundary slots to their human value. Trajectories/turns with
-    no in-window decision are skipped. `stats` gets the --turn-window metrics (unrounded).
-    `step_rewards` (one array per finished trajectory, `--repeat-cost`) is passed to
-    `window_gae`; None (default) is today's path, bit-identical.
-    """
     n_turn = hi - lo + 1
     if len(fin_bound) != len(finished):
         raise RuntimeError(f"{len(finished)} finished trajectories but {len(fin_bound)} "
@@ -838,7 +924,7 @@ def turn_window_batch(store: SlotStore, finished: list, fin_bound: list, vb: dic
             vals.append(float(vb[bslot]))
             terminals.append(sign * float(vb[bslot]))
         s_arr = np.array(s, np.int64)
-        turns = store.obs["global"][s_arr, 2].astype(np.int64)  # picker's turn, 1-based
+        turns = store.obs["global"][s_arr, 2].astype(np.int64)
         segs = [t for t in range(lo, hi + 1) if (turns == t).any()]
         if not segs:
             continue
@@ -863,7 +949,7 @@ def turn_window_batch(store: SlotStore, finished: list, fin_bound: list, vb: dic
         adv = np.concatenate(advs)
         ret = np.concatenate(rets)
         adv_n = (adv - adv.mean()) / (adv.std() + 1e-8)
-    else:  # the caller fails loud on an empty batch
+    else:
         slots = np.zeros(0, np.int64)
         adv = ret = adv_n = np.zeros(0, np.float32)
     if stats is not None:
@@ -871,7 +957,7 @@ def turn_window_batch(store: SlotStore, finished: list, fin_bound: list, vb: dic
                      tw_boundary_share=round(n_bound / max(n_seg, 1), 4),
                      tw_terminal_mean=round(float(np.mean(terms)) if terms else 0.0, 4),
                      tw_vb_mean=round(float(np.mean(vals)) if vals else 0.0, 4))
-        if hi > lo:  # per-turn detail only when the run stacks several turns
+        if hi > lo:
             for t in range(lo, hi + 1):
                 tt = turn_terms.get(t, [])
                 stats[f"tw_samples_t{t}"] = turn_samples.get(t, 0)
@@ -880,7 +966,6 @@ def turn_window_batch(store: SlotStore, finished: list, fin_bound: list, vb: dic
 
 
 def _spearman(x, y) -> float | None:
-    """Spearman rank correlation without scipy (average ranks for ties); None if undefined."""
     x = np.asarray(x, np.float64)
     y = np.asarray(y, np.float64)
     if len(x) < 2 or len(y) != len(x):
@@ -894,7 +979,7 @@ def _spearman(x, y) -> float | None:
             j = i + 1
             while j < len(a) and a[order[j]] == a[order[i]]:
                 j += 1
-            out[order[i:j]] = (i + 1 + j) / 2.0  # average of the 1-based ranks i+1..j
+            out[order[i:j]] = (i + 1 + j) / 2.0
             i = j
         return out
 
@@ -909,26 +994,6 @@ def grpo_batch(store: SlotStore, finished: list, fin_bound: list, fin_group: lis
                vb: dict[int, float], lo: int, hi: int, stats: dict | None = None,
                step_rewards: list[np.ndarray] | None = None, min_std: float = 0.02,
                group_size: int = 1):
-    """Group-relative advantages per turn (GRPO). Returns (slots, adv, ret, adv_n).
-
-    Same contract as `turn_window_batch` (`ppo_update` unchanged), but the baseline is the group's
-    own mean score instead of a learned critic. `fin_group` carries one encoded id per finished
-    seat trajectory, aligned with `finished`/`fin_bound`: `2*group + seat`, or -1 when ungrouped.
-    Each group is `group_size` episodes of one planned start (both seats stored: self-play).
-
-    Per trajectory and turn t in LO..HI: R_t = the turn-t boundary terminal stage 2 already uses
-    (signed human value at the first decision past t, or the episode reward when the game ended)
-    plus that turn's summed repeat-cost step rewards. The key is (group, seat, t); only groups whose
-    `fin_group` members are all present (this collect or, via the train loop's pending queue, an
-    earlier one) contribute. z =
-    (R - mean) / std over the key's members, with std < `min_std` a flat group (no gradient,
-    counted). The z-scores are returned as `adv_n` **without** the global re-normalisation.
-
-    `stats` gets grpo_groups, grpo_partial_groups, grpo_flat_groups, grpo_ungrouped,
-    grpo_distinct_starts, grpo_R_mean, grpo_R_std_within and grpo_rank_corr (Spearman of R_t vs the
-    member's final game outcome within each group-turn, averaged). Ungrouped trajectories in a
-    grouped run are a bug: this raises.
-    """
     if group_size < 1:
         raise ValueError(f"group_size={group_size} must be >= 1")
     if min_std < 0.0 or not np.isfinite(min_std):
@@ -939,7 +1004,6 @@ def grpo_batch(store: SlotStore, finished: list, fin_bound: list, fin_group: lis
     if step_rewards is not None and len(step_rewards) != len(finished):
         raise ValueError(f"{len(finished)} trajectories but {len(step_rewards)} step-reward arrays")
     n_turn = int(hi) - int(lo) + 1
-    # (group, seat) -> trajectories that finished in this collect; keys -> member records
     gs_count: dict[tuple[int, int], int] = {}
     records: dict[tuple[int, int, int], list[tuple[float, int, np.ndarray, float]]] = {}
     n_ungrouped = 0
@@ -954,7 +1018,7 @@ def grpo_batch(store: SlotStore, finished: list, fin_bound: list, fin_group: lis
             raise RuntimeError(f"turn-window entry has {len(entry)} turns, want {n_turn} "
                                f"(turns {lo}..{hi})")
         s_arr = np.array(s, np.int64)
-        turns = store.obs["global"][s_arr, 2].astype(np.int64)  # picker's turn, 1-based
+        turns = store.obs["global"][s_arr, 2].astype(np.int64)
         for t in range(int(lo), int(hi) + 1):
             idx = np.flatnonzero(turns == t)
             if not len(idx):
@@ -982,7 +1046,7 @@ def grpo_batch(store: SlotStore, finished: list, fin_bound: list, fin_group: lis
     n_groups = n_flat = 0
     for (g, seat, t), members in records.items():
         if (g, seat) not in complete:
-            continue  # a partial group (direct callers only: the train loop passes complete ones)
+            continue
         n_groups += 1
         rs = np.array([m[0] for m in members], np.float64)
         r_all.extend(rs.tolist())
@@ -999,19 +1063,16 @@ def grpo_batch(store: SlotStore, finished: list, fin_bound: list, fin_group: lis
             slot_parts.append(idx)
             advs.append(np.full(len(idx), zz, np.float32))
             rets.append(np.full(len(idx), r, np.float32))
-            if rew in (-1.0, 0.0, 1.0):  # final outcome only (truncated games excluded)
-                # per (group, seat, turn): pooling both seats would add each episode twice as
-                # mirrored (R, outcome) / (-R, -outcome) pairs, a correlation by construction
+            if rew in (-1.0, 0.0, 1.0):
                 rank_items.setdefault((g, seat, t), []).append((float(r), float(rew)))
     if slot_parts:
         slots = np.concatenate(slot_parts)
         adv = np.concatenate(advs)
         ret = np.concatenate(rets)
-    else:  # the caller fails loud on an empty batch
+    else:
         slots = np.zeros(0, np.int64)
-        adv = ret = np.zeros(0, np.float32)
-    adv_n = adv.copy()  # GRPO z-scores are used directly: no global re-normalisation
-    # Premise check (review B): does R_t rank sibling lines by their final result?
+        adv = ret = adv_n = np.zeros(0, np.float32)
+    adv_n = adv.copy()
     corrs = []
     for vals in rank_items.values():
         if len(vals) < 3:
@@ -1035,25 +1096,6 @@ def grpo_batch(store: SlotStore, finished: list, fin_bound: list, fin_group: lis
 
 
 class GrpoPendingGroups:
-    """Finished seat trajectories of incomplete planned groups, held across collects (--adv grpo).
-
-    A plan group is `group_size` episodes of one start; both seats are stored (self-play), so
-    completeness is per `(group, seat)`: all `group_size` members of that seat must be present.
-    Members finish in different collects, so a young incomplete group stays here and its store
-    slots are not released. `add(records, it)` merges one collect's finished trajectories and
-    returns `(used, expired, stats)`:
-
-    - `used`: every member of the groups that became complete with this collect (and whose
-      oldest member is at most `max_age` collects old);
-    - `expired`: every member of a group whose oldest member finished more than `max_age`
-      collects ago, checked before completion, so a stale member never enters the batch;
-    - the rest stays pending (also returned in `stats["grpo_pending_traj"]`).
-
-    The caller releases the store slots of `used + expired` exactly once and must not release a
-    held record. A record is a dict with `slots`, `rew`, `bound`, `gid`, `sr` and `vb` (see the
-    non-overlap loop); `finish_it` is stamped here.
-    """
-
     def __init__(self, max_age: int, group_size: int) -> None:
         if int(group_size) < 1:
             raise ValueError(f"group_size={group_size} must be >= 1")
@@ -1064,7 +1106,6 @@ class GrpoPendingGroups:
         self._pending: dict[tuple[int, int], list[dict]] = {}
 
     def add(self, records: list[dict], it: int) -> tuple[list[dict], list[dict], dict]:
-        """Merge this collect's records; return (used, expired, stats)."""
         for rec in records:
             gid = int(rec["gid"])
             if gid < 0:
@@ -1078,12 +1119,8 @@ class GrpoPendingGroups:
         for key in list(self._pending):
             members = self._pending[key]
             if len(members) > self.group_size:
-                # Same (group, seat) beyond G means a plan/index collision, not a partial group.
                 raise RuntimeError(f"GRPO: group {key[0]} seat {key[1]} has {len(members)} "
                                    f"members, want at most {self.group_size}")
-            # Expiry wins over completion: a member older than max_age must not enter the batch
-            # (its rollout-time log-probability is then further from the current policy than the
-            # clipped objective assumes).
             if int(it) - min(int(m["finish_it"]) for m in members) > self.max_age:
                 expired.extend(members)
                 del self._pending[key]
@@ -1104,12 +1141,6 @@ class GrpoPendingGroups:
         return used, expired, stats
 
     def counts(self, it: int | None = None) -> dict[int, int]:
-        """Pending members per encoded `2*group + seat` id (the collector's `fin_group` form).
-
-        With `it` set, keys already older than `max_age` at that collect are omitted: they will
-        expire in `add` even if this collect happens to fill them, so the collector must not wait
-        for them.
-        """
         out: dict[int, int] = {}
         for (g, seat), members in self._pending.items():
             if it is not None and int(it) - min(int(m["finish_it"]) for m in members) > self.max_age:
@@ -1120,15 +1151,6 @@ class GrpoPendingGroups:
 
 def build_start_plan(n_dags: int, n_fresh: int, n_episodes: int, group_size: int,
                      dags_p: float, rng: np.random.Generator) -> list[int]:
-    """Indices of a grouped start plan: one start per group, repeated `group_size` times.
-
-    Starts are drawn without repetition from each category (DAGS indices [0, n_dags), synthetic
-    fresh [n_dags, n_dags+n_fresh)) until that category is exhausted, then reshuffled: the groups
-    that actually run in one collect are distinct starts. Categories are mixed per group with
-    probability `dags_p` (the same knob as the ordinary DAGS draw); a missing category falls back to
-    the other. `n_episodes` is an upper bound on episode starts per collect, so the plan does not
-    exhaust mid-collect (an exhausted plan would leave group -1 and fail a grouped run loud).
-    """
     if group_size < 1:
         raise ValueError(f"group_size={group_size} must be >= 1")
     if n_dags < 0 or n_fresh < 0 or n_dags + n_fresh <= 0:
@@ -1159,13 +1181,6 @@ def build_start_plan(n_dags: int, n_fresh: int, n_episodes: int, group_size: int
 
 
 def validate_adv_filter(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
-    """Fail loud on bad --adv-filter-q combos (argparse error, exit 2).
-
-    Advantage filtering supports the plain GAE path only: VRPO advantages come from
-    the Q-critic (masking the policy terms would starve nothing, but the threshold
-    semantics were designed for GAE) and the privileged critic trains its value
-    from a separate head.
-    """
     q = float(args.adv_filter_q)
     if not 0.0 <= q < 1.0:
         ap.error(f"--adv-filter-q must be in [0, 1), got {args.adv_filter_q}")
@@ -1175,7 +1190,6 @@ def validate_adv_filter(args: argparse.Namespace, ap: argparse.ArgumentParser) -
 
 
 def validate_opp_shaping(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
-    """Fail loud on bad --win-explore/--shape-opp combos (argparse error, exit 2)."""
     if not 0.0 <= float(args.win_explore) <= 1.0:
         ap.error(f"--win-explore must be in [0, 1], got {args.win_explore}")
     if not 0.0 <= float(args.isw_floor) <= 1.0:
@@ -1212,20 +1226,6 @@ def validate_opp_shaping(args: argparse.Namespace, ap: argparse.ArgumentParser) 
 
 
 def validate_turn_window(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
-    """Fail loud on bad --turn-window/--turn-value combos (argparse error, exit 2).
-
-    The windowed path replaces the episode result with the human value at the first
-    decision past the window, so it needs plain self-play GAE: one learner seat per
-    episode (no BC opponents), no shaping, no line starts, no hints from the bank and no
-    target-window exploration. MyCard starts (`--dags-starts/--dags-starts2`) are allowed
-    with `--curric 0`: their prefix is replayed inside the VecEnv and never stored, so a
-    turn-2 start contributes no turn-1 learner samples. `--hint-shards` (human BC shards)
-    is the one hint source allowed, because its target is the human pick, not a searched one.
-    League episodes against a non-self opponent store only the learner's seat, so each turn's
-    boundary is the learner's next decision past it: the opponent's turn is part of the step
-    (defence run 2026-11-19: the turn-1 board is credited with surviving the opponent's turn 2).
-    Gauntlet episodes (--ga-episode-share) stay excluded.
-    """
     if args.turn_window is None:
         if args.turn_value is not None:
             ap.error("--turn-value needs --turn-window LO HI")
@@ -1245,7 +1245,6 @@ def validate_turn_window(args: argparse.Namespace, ap: argparse.ArgumentParser) 
         ap.error("--turn-window needs no --line-starts")
     if (args.dags_starts is not None or getattr(args, "dags_starts2", None) is not None) \
             and getattr(args, "curric", None) != 0:
-        # the prefix of a DAGS start is replayed inside the VecEnv (never stored): no curriculum over it
         ap.error("--turn-window with --dags-starts/--dags-starts2 needs --curric 0")
     if getattr(args, "hint_bank", None) is not None:
         ap.error("--turn-window needs no --hint-bank (searched hints; --hint-shards is the allowed source)")
@@ -1260,14 +1259,6 @@ def validate_turn_window(args: argparse.Namespace, ap: argparse.ArgumentParser) 
 
 
 def validate_group(args: argparse.Namespace, ap: argparse.ArgumentParser) -> None:
-    """Fail loud on bad --group/--adv grpo combos (argparse error, exit 2).
-
-    --group G plans G copies of each start for any --adv (the GAE control runs the identical plan).
-    --adv grpo reads those groups: it needs --turn-window (per-turn scores) and G > 1, plain
-    self-play (both seats stored), one process (DDP is refused in main once the world size is known)
-    and no --overlap (one collect/update code path). --curric/--seat-decks/--ext-dir do not compose
-    with a planned start list.
-    """
     g = int(args.group)
     if g < 0:
         ap.error(f"--group must be >= 0 (0 = off), got {g}")
@@ -1298,21 +1289,11 @@ def validate_group(args: argparse.Namespace, ap: argparse.ArgumentParser) -> Non
 
 
 def adv_filter_keep(adv: np.ndarray, q: float, min_thr: float) -> tuple[np.ndarray, float]:
-    """Advantage filtering (experiment X1): keep decisions with |adv| >= thr.
-
-    `thr = max(quantile(|adv|, q), min_thr)` over the iteration's batch, where `adv`
-    is the raw advantage array (before normalization). Returns the bool keep mask
-    (one per sample, aligned with the caller's batch) and the threshold.
-    """
     thr = max(float(np.quantile(np.abs(adv), float(q))), float(min_thr))
     return (np.abs(adv) >= thr), thr
 
 
 def vrpo_targets_batch(store: SlotStore, finished: list, lam: float):
-    """Expected-SARSA(λ) per finished seat trajectory (VRPO). Returns (slots, adv, ret, adv_n, info).
-
-    `info` has `vbar_mean` and `adv_diff` (mean |A_vrpo − A_gae| with GAE from V̄ as the value).
-    Raises RuntimeError on non-finite Q, V̄, advantages or returns (fail loud)."""
     slots, adv, ret, adv_n, info = _vrpo_batch(store, finished, lam)
     bad = (~np.isfinite(adv)).any() or (~np.isfinite(ret)).any()
     if bad or not np.isfinite(info["vbar_mean"]) or not np.isfinite(info["adv_diff"]):
@@ -1321,14 +1302,10 @@ def vrpo_targets_batch(store: SlotStore, finished: list, lam: float):
 
 
 def _fwd_of(m):
-    """Custom forwards (`forward_value`/`forward_q`/`_run`) bypass DDP's `forward` hook
-    (DDP has no such attributes), so unwrap to the underlying module for the calls."""
     return m.module if isinstance(m, DDP) else m
 
 
 def _nan_debug(model, loss, stats, obs, act, olp, rl, a_t, r_t) -> None:
-    """YGO_NAN_DEBUG=<dir>: called on a minibatch whose loss or gradient norm is non-finite (the step is skipped): save the
-    first such minibatch + weights to <dir>/nan_batch.pt and print which stats/inputs/grads are non-finite."""
     out = Path(os.environ["YGO_NAN_DEBUG"])
     if (out / "nan_batch.pt").exists():
         return
@@ -1345,6 +1322,67 @@ def _nan_debug(model, loss, stats, obs, act, olp, rl, a_t, r_t) -> None:
     print(f"NAN_DEBUG non-finite grads ({len(bad_grads)}): {bad_grads[:12]}", flush=True)
 
 
+def upload_iteration_batch(
+    store: SlotStore,
+    slots: np.ndarray,
+    adv_n: np.ndarray,
+    ret: np.ndarray,
+    dev: torch.device,
+    *,
+    kl_coef: float,
+    precision: str,
+    max_upload_gb: float,
+    staging: H2DStagingCache,
+    priv_critic: bool = False,
+    adv_keep: np.ndarray | None = None,
+    isw: np.ndarray | None = None,
+) -> dict:
+    """Upload obs/targets once per iteration via pinned staging + non_blocking H2D."""
+    cobs_np = None
+    if priv_critic:
+        policy_keys = [k for k in store.obs if k != "priv_code"]
+        cobs_np = critic_obs({k: np.ascontiguousarray(store.obs[k][slots]) for k in policy_keys},
+                             np.ascontiguousarray(store.obs["priv_code"][slots]))
+    per_slot = (sum(int(np.prod(v.shape[1:], dtype=np.int64)) * np.dtype(v.dtype).itemsize
+                    for v in store.obs.values()) + 8 + 4 + 4 + 4 + 64 * 2 + 4 + 4)
+    upload_once = per_slot * len(slots) <= max_upload_gb * 1e9
+    bundle = {
+        "upload_once": upload_once,
+        "cobs_np": cobs_np,
+        "obs_dev": None,
+        "act_dev": None,
+        "olp_dev": None,
+        "ref_dev": None,
+        "adv_dev": None,
+        "ret_dev": None,
+        "keep_dev": None,
+        "isw_dev": None,
+        "cobs_dev": None,
+    }
+    if not upload_once:
+        return bundle
+    compact_keys = {"cards", "global", "chain", "history", "obs_history", "hist_long"}
+    obs_dev = staging.gather_to_device(store.obs, slots, compact_float=False)
+    if precision in ("bf16", "fp16"):
+        for k in compact_keys:
+            if k in obs_dev:
+                obs_dev[k] = _compact_upload_dtype(obs_dev[k], precision)
+    bundle["obs_dev"] = obs_dev
+    bundle["act_dev"] = staging.upload_tensor("batch_act", store.action[slots])
+    bundle["olp_dev"] = staging.upload_tensor("batch_olp", store.logp[slots])
+    if kl_coef > 0:
+        bundle["ref_dev"] = staging.upload_tensor("batch_ref", store.ref_lp[slots])
+    bundle["adv_dev"] = staging.upload_tensor("batch_adv", adv_n)
+    bundle["ret_dev"] = staging.upload_tensor("batch_ret", ret)
+    if adv_keep is not None:
+        bundle["keep_dev"] = staging.upload_tensor("batch_keep", adv_keep)
+    if isw is not None:
+        bundle["isw_dev"] = staging.upload_tensor("batch_isw", isw)
+    if priv_critic and cobs_np is not None:
+        bundle["cobs_dev"] = staging.gather_to_device(cobs_np, np.arange(len(slots), dtype=np.int64))
+    return bundle
+
+
 def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: np.ndarray,
                adv_n: np.ndarray, ret: np.ndarray, rng: np.random.Generator, dev: torch.device,
                *, clip: float, vf_coef: float, kl_coef: float, ent_coef: float, epochs: int,
@@ -1352,70 +1390,35 @@ def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: 
                critic: PolicyNet | None = None, copt=None, priv_critic: bool = False,
                adv: str = "gae", upd_critic=None, hint: dict | None = None,
                adv_keep: np.ndarray | None = None, isw: np.ndarray | None = None,
-               kl_win_mult: float = 1.0) -> dict:
-    """Upload-once + PPO epochs over one batch. Returns per-iteration mean stats (raises on non-finite).
-
-    With `priv_critic`, the value loss trains `critic` (via `copt`) on the privileged
-    obs built from the stored `priv_code`, while the policy loss (pg + KL - entropy)
-    trains the policy; stats gain `critic_ev` / `policy_ev`. `--value-warmup` then
-    trains the critic alone.
-
-    With `adv="vrpo"` the critic loss is MSE of Q(s,a) to the expected-SARSA(λ) target G
-    (same coef/optimizer as the value loss); the policy loss is unchanged. Warm-up trains
-    the Q head only. Stats gain `q_ev` (+ `adv_diff` / `vbar_mean` are logged by the caller
-    from the batch targets). `adv="gae"` (default) is bit-identical to before.
-
-    With `hint` ({"obs": numpy obs dict, "act": int32 actions, "coef": C, "batch": B};
-    `--hint-bank`), after the PPO epochs one extra policy step minimizes
-    `C x CE(policy(obs), banked action)` on a minibatch of B banked decisions
-    per PPO update (hinted self-distillation: the bank holds successes found with the search's
-    help; there is no hint-conditioned policy, so this is fine-tuning on hinted
-    successes). Skipped during value warm-up. Stats gain `hint_ce` / `hint_acc` / `hint_loss`.
-    With `equiv` in the dict (`--hint-shards`, human BC shards) the target is train_bc's set loss,
-    `-log(sum of softmax over the equiv set)`, `hint_acc` counts argmax in the equiv set and
-    `hint_acc_exact` the exact pick. `hint=None` (default) is bit-identical to before.
-
-    With `adv_keep` (bool array, one per sample, `--adv-filter-q`): the plain-GAE
-    policy terms are means over the kept rows only (value loss stays over all
-    rows); stats gain `adv_keep`. `None` (default) is bit-identical to before.
-
-    Under DDP (process group initialized) every rank runs the same number of optimizer
-    steps per epoch: the MIN local minibatch count is all-reduced and each rank drops its
-    surplus tail minibatches, so no rank blocks on a collective the others have left.
-    Single-process (no process group) is bit-identical to before.
-    """
-    if dev.type == "cuda":
-        torch.cuda.empty_cache()
+               kl_win_mult: float = 1.0,
+               staging: H2DStagingCache | None = None,
+               preuploaded: dict | None = None) -> dict:
     if priv_critic and (critic is None or copt is None or "priv_code" not in store.obs):
         raise ValueError("--priv-critic 1 needs a critic, its optimizer and priv_code in the slot store")
-    cobs_np = None
-    if priv_critic:
-        assert critic is not None
-        policy_keys = [k for k in store.obs if k != "priv_code"]
-        cobs_np = critic_obs({k: np.ascontiguousarray(store.obs[k][slots]) for k in policy_keys},
-                             np.ascontiguousarray(store.obs["priv_code"][slots]))
-    per_slot = (sum(int(np.prod(v.shape[1:], dtype=np.int64)) * np.dtype(v.dtype).itemsize
-                    for v in store.obs.values()) + 8 + 4 + 4 + 4 + 64 * 2 + 4 + 4)
-    upload_once = per_slot * len(slots) <= max_upload_gb * 1e9
-    obs_dev = act_dev = olp_dev = ref_dev = adv_dev = ret_dev = perm_dev = None
-    cobs_dev = None
-    keep_dev = isw_dev = None
-    if upload_once:
-        obs_dev = {k: torch.from_numpy(np.ascontiguousarray(store.obs[k][slots])).to(dev)
-                   for k in store.obs}
-        act_dev = torch.from_numpy(np.ascontiguousarray(store.action[slots])).to(dev)
-        olp_dev = torch.from_numpy(np.ascontiguousarray(store.logp[slots])).to(dev)
-        ref_dev = torch.from_numpy(np.ascontiguousarray(store.ref_lp[slots])).to(dev)
-        adv_dev = torch.from_numpy(np.ascontiguousarray(adv_n)).to(dev)
-        ret_dev = torch.from_numpy(np.ascontiguousarray(ret)).to(dev)
-        perm_dev = torch.from_numpy(rng.permutation(len(slots))).to(dev)
-        if adv_keep is not None:
-            keep_dev = torch.from_numpy(np.ascontiguousarray(adv_keep)).to(dev)
-        if isw is not None:
-            isw_dev = torch.from_numpy(np.ascontiguousarray(isw)).to(dev)
-        if priv_critic:
-            assert cobs_np is not None
-            cobs_dev = to_torch(cobs_np, dev)
+    staging = staging or H2DStagingCache(dev, precision)
+    if preuploaded is not None:
+        bundle = preuploaded
+        upload_once = bool(bundle["upload_once"])
+        cobs_np = bundle["cobs_np"]
+    else:
+        bundle = upload_iteration_batch(
+            store, slots, adv_n, ret, dev,
+            kl_coef=kl_coef, precision=precision, max_upload_gb=max_upload_gb,
+            staging=staging, priv_critic=priv_critic, adv_keep=adv_keep, isw=isw,
+        )
+        upload_once = bool(bundle["upload_once"])
+        cobs_np = bundle["cobs_np"]
+
+    obs_dev = bundle["obs_dev"]
+    act_dev = bundle["act_dev"]
+    olp_dev = bundle["olp_dev"]
+    ref_dev = bundle["ref_dev"]
+    adv_dev = bundle["adv_dev"]
+    ret_dev = bundle["ret_dev"]
+    keep_dev = bundle["keep_dev"]
+    isw_dev = bundle["isw_dev"]
+    cobs_dev = bundle["cobs_dev"]
+
     t_up = time.time()
     model.train()
     if priv_critic:
@@ -1425,39 +1428,45 @@ def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: 
         upd_model.train()
     agg_sum: dict[str, torch.Tensor] = {}
     agg_n = 0
-    nan_skip = 0  # plain-PPO minibatches whose loss or gradient norm was non-finite: step skipped (stage P3, v3 + bf16)
+    nan_skip = 0
     n_mb = 0
     bad_loss = False
+    n_slots = len(slots)
     for _ in range(epochs):
         finite_epoch = torch.ones((), dtype=torch.bool, device=dev)
-        perm = rng.permutation(len(slots))
-        mb_dev = torch.from_numpy(perm).to(dev) if upload_once else None
-        n_local = (len(perm) + minibatch - 1) // minibatch if len(perm) else 0
+        n_local = (n_slots + minibatch - 1) // minibatch if n_slots else 0
         n_common = distmod.min_int(n_local, dev) if distmod.is_dist() else n_local
-        for k in range(0, min(len(perm), n_common * minibatch), minibatch):
+        if upload_once:
+            perm_gpu = torch.randperm(n_slots, device=dev) if n_slots else torch.empty(0, dtype=torch.long, device=dev)
+            perm = None
+        else:
+            perm = rng.permutation(n_slots)
+            perm_gpu = None
+        for k in range(0, n_common * minibatch, minibatch):
             if upload_once:
-                idx = mb_dev[k : k + minibatch]
-                obs = {key: v[idx] for key, v in obs_dev.items()}
-                act, olp = act_dev[idx], olp_dev[idx]
-                rl = ref_dev[idx] if kl_coef > 0 else None
-                a_t = adv_dev[idx]
-                r_t = ret_dev[idx]
-                k_t = keep_dev[idx] if keep_dev is not None else None
-                i_t = isw_dev[idx] if isw_dev is not None else None
-                cobs_t = {key: v[idx] for key, v in cobs_dev.items()} if priv_critic else None
+                assert perm_gpu is not None and obs_dev is not None
+                idx = perm_gpu[k : k + minibatch]
+                obs = {key: v.index_select(0, idx) for key, v in obs_dev.items()}
+                act, olp = act_dev.index_select(0, idx), olp_dev.index_select(0, idx)
+                rl = ref_dev.index_select(0, idx) if (kl_coef > 0 and ref_dev is not None) else None
+                a_t = adv_dev.index_select(0, idx)
+                r_t = ret_dev.index_select(0, idx)
+                k_t = keep_dev.index_select(0, idx) if keep_dev is not None else None
+                i_t = isw_dev.index_select(0, idx) if isw_dev is not None else None
+                cobs_t = {key: v.index_select(0, idx) for key, v in cobs_dev.items()} if (priv_critic and cobs_dev is not None) else None
             else:
+                assert perm is not None
                 mb = perm[k : k + minibatch]
                 sl = slots[mb]
-                obs = to_torch({key: v[sl] for key, v in store.obs.items()}, dev)
-                act = torch.from_numpy(store.action[sl]).to(dev)
-                olp = torch.from_numpy(store.logp[sl]).to(dev)
-                rl = torch.from_numpy(store.ref_lp[sl]).to(dev) if kl_coef > 0 else None
-                a_t = torch.from_numpy(adv_n[mb]).to(dev)
-                r_t = torch.from_numpy(ret[mb]).to(dev)
-                k_t = torch.from_numpy(adv_keep[mb]).to(dev) if adv_keep is not None else None
-                i_t = torch.from_numpy(isw[mb]).to(dev) if isw is not None else None
-                cobs_t = to_torch({key: v[mb] for key, v in cobs_np.items()}, dev) \
-                    if priv_critic else None
+                obs = staging.gather_to_device(store.obs, sl)
+                act = staging.upload_tensor("mb_act", store.action[sl])
+                olp = staging.upload_tensor("mb_olp", store.logp[sl])
+                rl = staging.upload_tensor("mb_ref", store.ref_lp[sl]) if kl_coef > 0 else None
+                a_t = staging.upload_tensor("mb_adv", adv_n[mb])
+                r_t = staging.upload_tensor("mb_ret", ret[mb])
+                k_t = staging.upload_tensor("mb_keep", adv_keep[mb]) if adv_keep is not None else None
+                i_t = staging.upload_tensor("mb_isw", isw[mb]) if isw is not None else None
+                cobs_t = staging.gather_to_device(cobs_np, mb) if (priv_critic and cobs_np is not None) else None
             fwd = _fwd_of(upd_model)
             cfwd = _fwd_of(upd_critic if upd_critic is not None else critic)
             if warm:
@@ -1470,7 +1479,7 @@ def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: 
                     finite_epoch = finite_epoch & torch.isfinite(loss).detach()
                     copt.zero_grad(set_to_none=True)
                     loss.backward()
-                    for n, p in critic.named_parameters():  # Q head only: trunk/value stay frozen
+                    for n, p in critic.named_parameters():
                         if not n.startswith("q_head.") and p.grad is not None:
                             p.grad = None
                     distmod.average_grads_(critic)
@@ -1490,7 +1499,7 @@ def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: 
                 elif priv_critic:
                     assert critic is not None and copt is not None
                     with _autocast(dev, precision):
-                        with torch.no_grad():  # critic value head only: no graph through the trunk
+                        with torch.no_grad():
                             _, cenc = cfwd._run(cobs_t)
                         cv = cfwd.value_head(cenc[:, 0]).squeeze(-1)
                         loss = torch.nn.functional.mse_loss(cv.float(), r_t)
@@ -1502,7 +1511,7 @@ def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: 
                     s = {"vf": loss.detach(), "critic_ev": explained_variance(cv, r_t)}
                 else:
                     with _autocast(dev, precision):
-                        with torch.no_grad():  # value head only: no graph through the trunk
+                        with torch.no_grad():
                             _, enc = fwd._run(obs)
                         v = fwd.value_head(enc[:, 0]).squeeze(-1)
                         loss = torch.nn.functional.mse_loss(v.float(), r_t)
@@ -1549,8 +1558,6 @@ def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: 
                 distmod.average_grads_(model)
                 gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 n_mb += 1
-                # one host sync per minibatch: a non-finite step would poison the weights and Adam state (smoke 1
-                # of stage P3 died at iteration 6); skip it, keep the first batch, fail loud if it recurs (below)
                 if not bool((torch.isfinite(gn) & torch.isfinite(loss)).item()):
                     nan_skip += 1
                     if os.environ.get("YGO_NAN_DEBUG"):
@@ -1566,7 +1573,7 @@ def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: 
                 else:
                     agg_sum[key] = t.clone()
             agg_n += 1
-        if not bool(finite_epoch.item()):  # single host sync per epoch
+        if not bool(finite_epoch.item()):
             bad_loss = True
             break
     if bad_loss:
@@ -1578,27 +1585,32 @@ def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: 
             raise RuntimeError(f"non-finite gradients in {nan_skip}/{n_mb} minibatches (> 5%)")
     hint_stats: dict[str, float] = {}
     if hint is not None and not warm and float(hint.get("coef", 0.0)) > 0.0:
-        # One hint-distillation step per PPO update (not per minibatch, so the coef
-        # means the same regardless of --epochs/--minibatch). Raises on non-finite.
-        hobs_np, hact_np = hint["obs"], np.ascontiguousarray(hint["act"])
-        hn_all = len(hact_np)
+        _preload_hint_to_gpu(hint, dev, precision, staging)
+        hobs_raw, hact_raw = hint["obs"], hint["act"]
+        hn_all = len(hact_raw)
         hn = min(int(hint.get("batch", 256)), hn_all)
-        hidx = rng.choice(hn_all, hn, replace=False)
-        hobs = to_torch({k: np.ascontiguousarray(v[hidx]) for k, v in hobs_np.items()}, dev)
-        hact = torch.from_numpy(np.ascontiguousarray(hact_np[hidx])).to(dev)
-        heq_np = hint.get("equiv")
-        heq = None if heq_np is None else torch.from_numpy(np.ascontiguousarray(heq_np[hidx])).to(dev)
+        if hint.get("_on_gpu"):
+            hidx_gpu = torch.randperm(hn_all, device=dev)[:hn]
+            hobs = {k: v.index_select(0, hidx_gpu) for k, v in hobs_raw.items()}
+            hact = hact_raw.index_select(0, hidx_gpu).to(torch.int64)
+            heq = hint["equiv"].index_select(0, hidx_gpu) if hint.get("equiv") is not None else None
+        else:
+            hidx = rng.choice(hn_all, hn, replace=False)
+            hobs = staging.gather_to_device(hobs_raw, hidx)
+            hact = staging.upload_tensor("hint_act_mb", np.ascontiguousarray(hact_raw[hidx])).to(torch.int64)
+            heq_np = hint.get("equiv")
+            heq = staging.upload_tensor("hint_eq_mb", np.ascontiguousarray(heq_np[hidx])) if heq_np is not None else None
         fwd_h = _fwd_of(upd_model)
         model.train()
         with _autocast(dev, precision):
             hlogits = fwd_h(hobs)
             hlp = masked_log_softmax(hlogits)
-            if heq is None:  # --hint-bank: CE on the banked action (today's target)
+            if heq is None:
                 hce = -hlp.gather(1, hact[:, None]).squeeze(1).mean()
                 hacc = (hlogits.argmax(1) == hact).float().mean()
                 hacc_x = None
-            else:  # --hint-shards: train_bc's set target (-log sum softmax over the equiv set)
-                if heq.shape[1] > hlogits.shape[1]:  # a trimmed forward: keep the visible options
+            else:
+                if heq.shape[1] > hlogits.shape[1]:
                     heq = heq[:, : hlogits.shape[1]]
                 elif heq.shape[1] < hlogits.shape[1]:
                     heq = torch.cat([heq, torch.zeros((len(heq), hlogits.shape[1] - heq.shape[1]),
@@ -1620,8 +1632,6 @@ def ppo_update(model: PolicyNet, upd_model, opt, vopt, store: SlotStore, slots: 
         if hacc_x is not None:
             hint_stats["hint_acc_exact"] = float(hacc_x.item())
     agg_mean = {k: float((v / agg_n).item()) for k, v in agg_sum.items()} if agg_n else {}
-    # the hint step is one step, not a PPO minibatch: its stats are not averaged over agg_n (which they were,
-    # dividing hint_ce/hint_acc by the minibatch count and deflating every PPO stat by one count; 2026-10-08)
     agg_mean.update(hint_stats)
     t_update = time.time() - t_up
     model.eval()
@@ -1637,208 +1647,103 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--emb", type=Path, default=ROOT / "data/cards/emb/qwen3-0.6b-d512.npz")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--envs", type=int, default=512)  # open trajectories must fit --store (≈ envs × 550)
+    ap.add_argument("--envs", type=int, default=512)
     _eff = _effective_cores()
     _eval_default = max(1, _eff // 2)
     ap.add_argument("--threads", type=int, default=max(2, _eff - _eval_default))
-    ap.add_argument("--eval-mode", choices=("async", "sync"), default="async",
-                    help="async: eval_ckpt.py subprocess while training continues; sync: blocking in-process")
-    ap.add_argument("--eval-threads", type=int, default=_eval_default,
-                    help="CPUs for the eval subprocess (async mode)")
-    ap.add_argument("--recv-batch", type=int, default=None, help="async recv batch (default: envs // 4)")
-    ap.add_argument("--precision", default=None, help="fp32|bf16 (default: bf16 on cuda, fp32 on cpu)")
-    ap.add_argument("--max-upload-gb", type=float, default=6.0, help="device-upload-once budget per iteration")
-    ap.add_argument("--max-decisions", type=int, default=1500, help="per game, both seats")
+    ap.add_argument("--eval-mode", choices=("async", "sync"), default="async")
+    ap.add_argument("--eval-threads", type=int, default=_eval_default)
+    ap.add_argument("--recv-batch", type=int, default=None)
+    ap.add_argument("--precision", default=None)
+    ap.add_argument("--max-upload-gb", type=float, default=6.0)
+    ap.add_argument("--max-decisions", type=int, default=1500)
     ap.add_argument("--trunc-reward", type=float, default=-0.5)
-    ap.add_argument("--p-bc", type=float, default=0.3, help="share of episodes vs the frozen BC policy (ignored with --league 1)")
-    ap.add_argument("--dags-starts", type=Path, default=None,
-                    help="DAGS starts file (scripts/train/build_dags_starts.py output); unset = no mid-game starts")
-    ap.add_argument("--dags-starts2", type=Path, default=None, metavar="PATH",
-                    help="MyCard S1+S2 starts, sampled 1:1 by count (n = the smaller file): PATH is a dir holding "
-                         "s1.jsonl + s2.jsonl (the internal start builder's output) or the pair as S1,S2. Logs "
-                         "start_s1_*/start_s2_*/fresh_* episode stats; unset = off")
-    ap.add_argument("--line-starts", type=Path, default=None,
-                    help="combo-line starts (rl/lines.py; scripts/train/build_line_starts.py): appended to the DAGS starts; "
-                         "their opponent replays an engine-verified line until our bot changes it, then P continues")
-    ap.add_argument("--dags-p", type=float, default=0.0,
-                    help="share of episodes starting mid-game from --dags-starts (0 = off, bit-identical)")
-    ap.add_argument("--curric", type=int, choices=(0, 1), default=0,
-                    help="1: pass-rate curriculum over the DAGS starts (Kolibri 3.2.2.5; "
-                    "0 = uniform starts, bit-identical)")
-    ap.add_argument("--curric-every", type=int, default=5,
-                    help="push fresh start weights to the VecEnv every N iterations")
-    ap.add_argument("--curric-eps", type=float, default=0.02,
-                    help="floor weight per start (exploration + solved/hopeless share)")
-    ap.add_argument("--curric-min-n", type=int, default=4,
-                    help="episodes per start before it can count as solved/hopeless")
-    ap.add_argument("--curric-drop-solved", type=int, choices=(0, 1), default=1,
-                    help="1: drop zero-variance groups (starts solved K/K or 0/K) from the PPO batch")
-    ap.add_argument("--hint-bank", type=Path, default=None,
-                    help="hinted self-distillation bank (scripts/train/hint_bank.py output); unset = off")
-    ap.add_argument("--hint-shards", type=Path, default=None, metavar="DIR",
-                    help="human BC shards (decklight.model.bc_data; the internal human-shard builder) as the "
-                         "hint source: set target = -log sum softmax over each shard's equiv set (train_bc's "
-                         "target). Mutually exclusive with --hint-bank; needs --hint-coef > 0; unset = off")
-    ap.add_argument("--hint-coef", type=float, default=0.0,
-                    help="auxiliary loss coef C: C x CE(policy(obs), banked action) per PPO update (0 = off)")
-    ap.add_argument("--hint-batch", type=int, default=256,
-                    help="banked decisions per PPO update's hint step")
-    ap.add_argument("--hint-start-bonus", type=float, default=0.0,
-                    help="extra curriculum weight for starts present in the hint bank (0 = off, needs --curric 1)")
-    ap.add_argument("--league", type=int, choices=(0, 1), default=0,
-                    help="0: today's self-play/vs-BC mix (default); 1: PFSP league (snapshots + ygo-agent)")
-    ap.add_argument("--p-self", type=float, default=0.4, help="league: share of self-play episodes")
-    ap.add_argument("--p-ygoagent", type=float, default=0.15,
-                    help="league: absolute share of ygo-agent episodes (0 = off; inert with --ga-episode-share > 0)")
-    ap.add_argument("--ga-episode-share", type=float, default=0.0,
-                    help="deck-aware league: share of episodes drawn gauntlet-vs-gauntlet "
-                    "(0 = off, bit-identical); ygo-agent only plays those, via --ga-ygo-share")
-    ap.add_argument("--ga-ygo-share", type=float, default=0.5,
-                    help="within gauntlet-vs-gauntlet episodes, share played vs ygo-agent "
-                    "(the rest use the league draw without YGO)")
-    ap.add_argument("--learner-gauntlet", type=int, choices=(0, 1), default=0,
-                    help="0: overfitting rule (default) - the learner never pilots gauntlet decks: "
-                    "ordinary episodes draw from the train pool only and gauntlet episodes draw "
-                    "one pool + one gauntlet deck with the learner on the pool seat; "
-                    "1: today's behaviour (learner pilots gauntlet decks too), for reproducing old runs")
-    ap.add_argument("--league-fixed", action="append", default=[], metavar="name=path",
-                    help="extra fixed league opponent from a checkpoint (repeatable, e.g. ft-swv=path/best.pt)")
-    ap.add_argument("--league-fixed-share", type=float, default=0.0,
-                    help="league: absolute episode share for the --league-fixed pool (split inside by PFSP)")
-    ap.add_argument("--league-greedy-share", type=float, default=0.0,
-                    help="league: absolute episode share vs the scripted greedy policy (0 = off)")
-    ap.add_argument("--snap-every", type=int, default=40, help="league: freeze a snapshot every N iterations")
-    ap.add_argument("--league-size", type=int, default=6,
-                    help="league: newest snapshots kept as opponents (0 = no snapshots)")
-    ap.add_argument("--rollout", type=int, default=32768, help="finished samples per PPO iteration")
-    ap.add_argument("--store", type=int, default=400_000,
-                    help="sample slots (open trajectories, finished batch, held --group members)")
+    ap.add_argument("--p-bc", type=float, default=0.3)
+    ap.add_argument("--dags-starts", type=Path, default=None)
+    ap.add_argument("--dags-starts2", type=Path, default=None, metavar="PATH")
+    ap.add_argument("--line-starts", type=Path, default=None)
+    ap.add_argument("--dags-p", type=float, default=0.0)
+    ap.add_argument("--curric", type=int, choices=(0, 1), default=0)
+    ap.add_argument("--curric-every", type=int, default=5)
+    ap.add_argument("--curric-eps", type=float, default=0.02)
+    ap.add_argument("--curric-min-n", type=int, default=4)
+    ap.add_argument("--curric-drop-solved", type=int, choices=(0, 1), default=1)
+    ap.add_argument("--hint-bank", type=Path, default=None)
+    ap.add_argument("--hint-shards", type=Path, default=None, metavar="DIR")
+    ap.add_argument("--hint-coef", type=float, default=0.0)
+    ap.add_argument("--hint-batch", type=int, default=256)
+    ap.add_argument("--hint-start-bonus", type=float, default=0.0)
+    ap.add_argument("--league", type=int, choices=(0, 1), default=0)
+    ap.add_argument("--p-self", type=float, default=0.4)
+    ap.add_argument("--p-ygoagent", type=float, default=0.15)
+    ap.add_argument("--ga-episode-share", type=float, default=0.0)
+    ap.add_argument("--ga-ygo-share", type=float, default=0.5)
+    ap.add_argument("--learner-gauntlet", type=int, choices=(0, 1), default=0)
+    ap.add_argument("--league-fixed", action="append", default=[], metavar="name=path")
+    ap.add_argument("--league-fixed-share", type=float, default=0.0)
+    ap.add_argument("--league-greedy-share", type=float, default=0.0)
+    ap.add_argument("--snap-every", type=int, default=40)
+    ap.add_argument("--league-size", type=int, default=6)
+    ap.add_argument("--rollout", type=int, default=32768)
+    ap.add_argument("--store", type=int, default=400_000)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--minibatch", type=int, default=1024)
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--lam", type=float, default=0.95)
-    ap.add_argument("--adv", choices=("gae", "vrpo", "grpo"), default="gae",
-                    help="gae: GAE advantages (default); vrpo: Q-critic + expected-SARSA(λ) advantages; "
-                         "grpo: group-relative advantages over planned starts (needs --group > 1 and "
-                         "--turn-window)")
-    ap.add_argument("--group", type=int, default=0,
-                    help="GRPO grouped starts: plan K distinct starts, each repeated G times (2 or more); "
-                         "pushes a fresh plan before every collect. 0 = off, bit-identical")
-    ap.add_argument("--grpo-min-std", type=float, default=0.02,
-                    help="--adv grpo: groups whose R_t std is below this are flat (no gradient, counted)")
-    ap.add_argument("--grpo-max-age", type=int, default=4,
-                    help="--adv grpo: collect an incomplete group may wait for its missing members; "
-                         "older groups are released and counted (0 = same collect only)")
-    ap.add_argument("--adv-filter-q", type=float, default=0.0,
-                    help="X1: train the PPO policy terms only on the decisions with the largest "
-                    "|advantage| (quantile q of the iteration batch, 0 = off, bit-identical)")
-    ap.add_argument("--adv-filter-min", type=float, default=0.01,
-                    help="X1: floor for the advantage-filter threshold")
-    ap.add_argument("--win-explore", type=float, default=0.0,
-                    help="EPS: on opponent-turn chain-0 learner decisions with a legal activation, "
-                         "sample from (1-EPS)*pi + EPS*uniform(legal activations) and weight the "
-                         "advantage by min(1, pi/mu) (0 = off, bit-identical)")
-    ap.add_argument("--isw-floor", type=float, default=0.0,
-                    help="F: floor the stored --win-explore IS weight on target-window rows at "
-                         "max(min(1, pi/mu), F) so explored activations keep a minimum weight "
-                         "(requires --win-explore > 0; 0 = off, bit-identical)")
-    ap.add_argument("--shape-opp", type=float, default=0.0,
-                    help="LAMBDA: potential-based shaping Phi = -LAMBDA*(opp hand+field)/10 "
-                         "(0 = off, identical returns/advantages)")
-    ap.add_argument("--repeat-cost", type=float, default=0.0,
-                    help="penalty on a learner decision that leads back to a position it already had "
-                         "this turn (greedy loops; 0 = off, bit-identical)")
-    ap.add_argument("--conc-shape", type=Path, default=None, metavar="DIR",
-                    help="potential shaping from the concession model v2 in DIR (best.pt + metrics.jsonl): every "
-                         "decision gets c * (Phi(next) - Phi(now)), Phi = P(opp concedes this turn) - P(I concede "
-                         "this turn) from the picker's view (NOTEBOOK 2026-11-20 concession-shaping run)")
-    ap.add_argument("--conc-coef", type=float, default=0.5, help="c of --conc-shape")
-    ap.add_argument("--turn-window", type=int, nargs=2, default=None, metavar=("LO", "HI"),
-                    help="train only the decisions of turns LO..HI: each turn t in LO..HI is trained with "
-                         "the human value (--turn-value) of the position at the first decision past turn t "
-                         "(self-play only: --p-bc 0 --league 0 --adv gae or grpo; unset = off, bit-identical)")
-    ap.add_argument("--turn-value", type=Path, default=None,
-                    help="--turn-window: human value checkpoint (scripts/eval/audit/value_human_eval.py)")
+    ap.add_argument("--adv", choices=("gae", "vrpo", "grpo"), default="gae")
+    ap.add_argument("--group", type=int, default=0)
+    ap.add_argument("--grpo-min-std", type=float, default=0.02)
+    ap.add_argument("--grpo-max-age", type=int, default=4)
+    ap.add_argument("--adv-filter-q", type=float, default=0.0)
+    ap.add_argument("--adv-filter-min", type=float, default=0.01)
+    ap.add_argument("--win-explore", type=float, default=0.0)
+    ap.add_argument("--isw-floor", type=float, default=0.0)
+    ap.add_argument("--shape-opp", type=float, default=0.0)
+    ap.add_argument("--repeat-cost", type=float, default=0.0)
+    ap.add_argument("--conc-shape", type=Path, default=None, metavar="DIR")
+    ap.add_argument("--conc-coef", type=float, default=0.5)
+    ap.add_argument("--turn-window", type=int, nargs=2, default=None, metavar=("LO", "HI"))
+    ap.add_argument("--turn-value", type=Path, default=None)
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.003)
     ap.add_argument("--kl-coef", type=float, default=0.1)
-    ap.add_argument("--kl-win-mult", type=float, default=1.0,
-                    help="weight of the KL term on opponent-turn chain-0 rows with a legal activation "
-                         "(0 = no anchor to the reference there; 1 = off, bit-identical)")
-    ap.add_argument("--win-explore-lines-only", type=int, choices=(0, 1), default=0,
-                    help="1: --win-explore only in combo-line episodes (--line-starts), where interrupting the "
-                         "scripted line is the point; plain games keep on-policy sampling (0 = off, bit-identical)")
-    ap.add_argument("--value-warmup", type=int, default=2, help="first iterations train the value head only")
-    ap.add_argument("--value-lr", type=float, default=3e-4,
-                    help="lr of the value head's own optimizer (warm-up iterations); lower to fine-tune a trained head")
-    ap.add_argument("--priv-critic", type=int, choices=(0, 1), default=0,
-                    help="1: separate privileged critic (sees hidden cards); the policy stays honest")
-    ap.add_argument("--value-init", type=Path, default=None,
-                    help="copy value_head from this checkpoint (e.g. value_p: same trunk as --init, trained head)")
-    ap.add_argument("--focus-deck", type=Path, nargs="+", default=None,
-                    help="per-deck fine-tune: one or more .ydk files or directories (whose *.ydk "
-                    "files are read in sorted order); the focus decks fill --focus-share of seats")
-    ap.add_argument("--focus-share", type=float, default=0.5,
-                    help="share of uniformly drawn seats holding the --focus-deck (0, 1 exclusive)")
-    ap.add_argument("--log-games", type=int, default=0,
-                    help="per iteration, append up to K finished episodes (uniform seeded sample) as "
-                    "replayable records to <out>/train_games/it-NNNN.jsonl (0 = off, bit-identical)")
-    ap.add_argument("--critic-init", type=Path, default=None,
-                    help="critic init checkpoint (default: --init)")
-    ap.add_argument("--ga-workers", type=int, default=8,
-                    help="league ygo-agent: TFLite interpreter pool size (same moves as 1, ~3x faster)")
+    ap.add_argument("--kl-win-mult", type=float, default=1.0)
+    ap.add_argument("--win-explore-lines-only", type=int, choices=(0, 1), default=0)
+    ap.add_argument("--value-warmup", type=int, default=2)
+    ap.add_argument("--value-lr", type=float, default=3e-4)
+    ap.add_argument("--priv-critic", type=int, choices=(0, 1), default=0)
+    ap.add_argument("--value-init", type=Path, default=None)
+    ap.add_argument("--focus-deck", type=Path, nargs="+", default=None)
+    ap.add_argument("--focus-share", type=float, default=0.5)
+    ap.add_argument("--log-games", type=int, default=0)
+    ap.add_argument("--critic-init", type=Path, default=None)
+    ap.add_argument("--ga-workers", type=int, default=8)
     ap.add_argument("--eval-every", type=int, default=10)
-    ap.add_argument("--save-every", type=int, default=0,
-                    help="save a full-state snapshot <out>/snap-NNNN.pt every N iterations (0 = off)")
-    ap.add_argument("--eval-seeds", type=int, default=6, help="vs BC: seeds per ordered deck pair")
-    ap.add_argument("--ga-seeds", type=int, default=1, help="vs ygo-agent: seeds per deck pair")
-    ap.add_argument("--gauntlet-decks", type=Path, default=ROOT / "decks/gauntlet",
-                    help="ygo-agent's own lists (in its 864-card vocabulary); also in the training pool")
-    ap.add_argument("--ga-opps", type=int, default=4, help="vs ygo-agent: each gauntlet deck vs its next k decks")
+    ap.add_argument("--save-every", type=int, default=0)
+    ap.add_argument("--eval-seeds", type=int, default=6)
+    ap.add_argument("--ga-seeds", type=int, default=1)
+    ap.add_argument("--gauntlet-decks", type=Path, default=ROOT / "decks/gauntlet")
+    ap.add_argument("--ga-opps", type=int, default=4)
     ap.add_argument("--no-ygoagent", action="store_true")
-    ap.add_argument("--hours", type=float, default=1.0, help="stop (then final eval) after this much training")
-    ap.add_argument("--iters", type=int, default=0, help="stop after this many iterations (0 = by --hours)")
-    ap.add_argument("--deck-opps", type=Path, default=None,
-                    help="deck-bound opponents (JSON list of {name, ckpt, decks}; scripts/train/tsoj/deck_opps.py): their "
-                    "decks join the train pool, and when the opponent seat holds one, its net pilots it "
-                    "(with --deck-opp-share). Needs --league 1")
-    ap.add_argument("--seat-decks", type=Path, nargs=2, default=None, metavar=("FIRST", "SECOND"),
-                    help="per-seat deck lists (dirs of .ydk or files) replacing the train pool: every training game "
-                    "puts a FIRST list on seat 0 (moves first) and a SECOND list on seat 1, uniformly, through the env "
-                    "schedule (exploiter runs, docs/plans/2026-11-19-concession-league.md). Needs --log-games >= 1")
-    ap.add_argument("--learner-seat", type=int, choices=(0, 1), default=None,
-                    help="the learner always plays this seat (0 = first); default: drawn per episode")
-    ap.add_argument("--extra-pool", type=Path, nargs="+", default=None,
-                    help="more .ydk lists for the train pool (master plan cycle 1: the meta lists join the r1 pool); "
-                    "a list already in the pool (same main + extra) is not added twice")
-    ap.add_argument("--drop-pool", nargs="+", default=None,
-                    help="pool deck names (stems) left out of training, e.g. the held-out lists of a Forge split")
-    ap.add_argument("--deck-opp-share", type=float, default=1.0,
-                    help="--deck-opps: probability a bound deck on the opponent seat is piloted by its net")
-    ap.add_argument("--ext-dir", type=Path, default=None,
-                    help="external episodes (decklight.rl.remote; tsoj PPO): read <dir>/ep-*.npz into each batch as "
-                    "finished learner trajectories, publish the weights to <dir>/weights.pt after every update")
-    ap.add_argument("--ext-share", type=float, default=0.3,
-                    help="--ext-dir: target share of external samples in a batch (quota = rollout * s / (1 - s))")
-    ap.add_argument("--ext-max-lag", type=int, default=4,
-                    help="--ext-dir: drop episodes whose oldest decision used weights older than it - LAG")
-    ap.add_argument("--ext-wait-s", type=float, default=600.0,
-                    help="--ext-dir: wait up to this long per iteration for the quota (keeps the share fixed)")
-    ap.add_argument("--ext-zero-iters", type=int, default=3,
-                    help="--ext-dir: fail after this many consecutive iterations with 0 external episodes")
-    ap.add_argument("--resume", type=Path, default=None,
-                    help="continue a run from its rl/ dir: last.pt (policy, critic, optimizers, iteration), "
-                         "curriculum.json and the iter-NNNN.pt league snapshots; --init stays the KL/eval anchor, "
-                         "--iters counts from iteration 0, --hours is this segment's budget. PFSP win-rate EMAs "
-                         "restart at 0.5 and the iteration-0 eval is skipped.")
+    ap.add_argument("--hours", type=float, default=1.0)
+    ap.add_argument("--iters", type=int, default=0)
+    ap.add_argument("--deck-opps", type=Path, default=None)
+    ap.add_argument("--seat-decks", type=Path, nargs=2, default=None, metavar=("FIRST", "SECOND"))
+    ap.add_argument("--learner-seat", type=int, choices=(0, 1), default=None)
+    ap.add_argument("--extra-pool", type=Path, nargs="+", default=None)
+    ap.add_argument("--drop-pool", nargs="+", default=None)
+    ap.add_argument("--deck-opp-share", type=float, default=1.0)
+    ap.add_argument("--ext-dir", type=Path, default=None)
+    ap.add_argument("--ext-share", type=float, default=0.3)
+    ap.add_argument("--ext-max-lag", type=int, default=4)
+    ap.add_argument("--ext-wait-s", type=float, default=600.0)
+    ap.add_argument("--ext-zero-iters", type=int, default=3)
+    ap.add_argument("--resume", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--fused-adam", dest="fused_adam", action=argparse.BooleanOptionalAction, default=None,
-                    help="fused AdamW kernels (default: on when --device is cuda)")
-    ap.add_argument("--compile", action="store_true", default=False,
-                    help="torch.compile(model, dynamic=True) for the update forward only (rollout stays eager)")
-    ap.add_argument("--overlap", action="store_true", default=False,
-                    help="overlap the next rollout with the PPO update (background collect, one-iteration lag)")
+    ap.add_argument("--fused-adam", dest="fused_adam", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--compile", action="store_true", default=False)
+    ap.add_argument("--overlap", action="store_true", default=False)
     args = ap.parse_args()
     validate_adv_filter(args, ap)
     validate_opp_shaping(args, ap)
@@ -1866,6 +1771,7 @@ def main() -> None:
         args.precision = "bf16" if dev.type == "cuda" else "fp32"
     if args.fused_adam is None:
         args.fused_adam = dev.type == "cuda"
+    staging = H2DStagingCache(dev, args.precision)
 
     def fail(msg: str):
         line = f"ALERT train_rl: {msg}"
@@ -1878,7 +1784,6 @@ def main() -> None:
         raise SystemExit(3)
 
     def fail2(msg: str):
-        """Startup usage error (exit 2): --adv vrpo without a Q-capable critic."""
         line = f"ALERT train_rl: {msg}"
         print(line, flush=True)
         try:
@@ -1889,7 +1794,6 @@ def main() -> None:
         raise SystemExit(2)
 
     def alert(msg: str):
-        """Non-fatal ALERT (training continues): q_ev collapse warning."""
         if is_dist and dist_rank != 0:
             return
         line = f"ALERT train_rl: {msg}"
@@ -1901,7 +1805,6 @@ def main() -> None:
             pass
 
     def _any_true(local: bool) -> bool:
-        """Collective OR across ranks (single-process: the local value)."""
         if not is_dist:
             return local
         t = torch.tensor([1 if local else 0], dtype=torch.long, device=dev)
@@ -1909,11 +1812,6 @@ def main() -> None:
         return bool(t.item())
 
     def dfail_if_any(local_bad: bool, msg_fn) -> None:
-        """Fail when ANY rank's local condition holds: ALERT from rank 0, all ranks exit 3.
-
-        All ranks must call this together (same point in the iteration) so no rank
-        blocks on a collective the others have left; torchrun then tears down the job.
-        """
         bad = _any_true(local_bad)
         if bad:
             if dist_rank == 0:
@@ -1922,7 +1820,6 @@ def main() -> None:
                 raise SystemExit(3)
 
     def check_params_match(tag: str) -> None:
-        """Iteration-1 + every-eval param checksum: ALERT + exit when ranks differ."""
         if not is_dist:
             return
         ok = distmod.checksum_ok(model, dev)
@@ -1931,7 +1828,6 @@ def main() -> None:
     qev_bad = 0
 
     def note_qev(it: int, agg_mean: dict, warm: bool) -> None:
-        """q_ev < -1 for 5 consecutive iterations after warm-up → ALERT (no exit)."""
         nonlocal qev_bad
         if args.adv != "vrpo" or warm:
             return
@@ -1943,17 +1839,15 @@ def main() -> None:
                 qev_bad = 0
         else:
             qev_bad = 0
+
     if dev.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     args.out.mkdir(parents=True, exist_ok=True)
-    # Fail fast on incompatible curriculum/hint flags (before evaluate(0) runs any games).
     if args.curric and not args.dags_p > 0:
         fail(f"--curric 1 without --dags-p > 0 (positions are DAGS starts)")
     validate_hint_flags(args, fail)
 
-    # decks: training pool = pool - holdout (+ gauntlet slice for ga episodes only
-    # with --learner-gauntlet 0, the overfitting rule); eval = fixed 4 train + 4 holdout sample
     hold = set((ROOT / "decks/pool/HOLDOUT").read_text().split()) | {"kewl-tune"}
     pool = sorted((ROOT / "decks/pool").glob("*.ydk"))
     gfiles = sorted(args.gauntlet_decks.glob("*.ydk"))
@@ -1976,8 +1870,6 @@ def main() -> None:
     deck_opp_specs: list[dict] = []
     deck_opp_idx: dict[int, str] = {}
     if args.deck_opps is not None:
-        # bound decks are pool decks (before the gauntlet slice, so ga_start / the overfitting rule are unchanged);
-        # a list already in the pool is bound where it is, not added twice
         if not args.league:
             fail("--deck-opps needs --league 1")
         try:
@@ -2052,7 +1944,7 @@ def main() -> None:
             shown = ", ".join(str(p) for p in focus_paths)
             print(f"[focus] {shown} x{n_f} of {len(train_decks)} seats "
                   f"(share {n_f / len(train_decks):.3f}, target {args.focus_share})", flush=True)
-        if deck_opp_specs:  # focus dedups and copies pool decks: re-bind by deck identity (copies of a bound list stay bound)
+        if deck_opp_specs:
             deck_opp_idx = bind_deck_opps(pool_train, deck_opp_key)
             if dist_rank == 0:
                 print(f"[deck-opps] after focus: {len(deck_opp_idx)} bound seats of {len(pool_train)} pool decks", flush=True)
@@ -2064,7 +1956,7 @@ def main() -> None:
 
     a = _run_args(args.init)
     hist, known = int(a.get("hist", 0) or 0), bool(a.get("known", False))
-    observable = bool(a.get("observable_history", False))  # X2-style student: reads obs_history (NOTEBOOK 2026-11-10)
+    observable = bool(a.get("observable_history", False))
     emb = dict(np.load(args.emb))
     use_q_policy = args.adv == "vrpo" and not args.priv_critic
     use_q_critic = args.adv == "vrpo" and bool(args.priv_critic)
@@ -2078,8 +1970,6 @@ def main() -> None:
         model.value_head.load_state_dict(vs)
     for p in ref.parameters():
         p.requires_grad_(False)
-    # --turn-window: the human value read at each turn's boundary (the first decision past it).
-    # It reads the same obs the learner stores, filtered to the keys present (awr_weights.py's rule).
     turn_net = None
     if args.turn_window is not None:
         if not args.turn_value.is_file():
@@ -2127,7 +2017,6 @@ def main() -> None:
             fail2(f"--resume {rpath}: iteration {it0}")
         if args.iters and it0 >= args.iters:
             fail2(f"--resume {rpath}: already at iteration {it0} >= --iters {args.iters}")
-        # invariant: the loaded policy is the one evaluated at it0 (fp16 iter checkpoint), not --init
         iref = args.resume / f"iter-{it0:04d}.pt"
         if iref.is_file():
             ist = torch.load(iref, map_location=dev, weights_only=False)
@@ -2147,15 +2036,6 @@ def main() -> None:
         if owner is None or not getattr(owner, "has_q", False):
             fail2("--adv vrpo needs a Q-capable critic "
                   f"({'privileged critic' if args.priv_critic else 'policy net'} built with q=True)")
-    # Update forward only: rollout Collector keeps the eager `model`; the compiled
-    # module shares parameters with it, so optimizer steps and saved state_dicts are unchanged.
-    # Under DDP the policy (and privileged critic) are wrapped for gradient averaging;
-    # forwards for the update go through the DDP wrapper, the rollout keeps the eager
-    # `model`. find_unused_parameters=True: the warm-up value/Q-only steps backprop
-    # only the head (trunk computed under no_grad), and with --priv-critic the
-    # policy's own value head never gets a gradient (ppo_loss_priv trains the
-    # critic's head instead) — both leave parameters unused in some backward.
-    # --compile is skipped under DDP (eager forwards); single-process is unchanged.
     if is_dist:
         ddp_kwargs = {"find_unused_parameters": True}
         if dev.type == "cuda":
@@ -2181,7 +2061,6 @@ def main() -> None:
     engine = Engine()
 
     def save_critic_pt() -> None:
-        """priv-critic only: fp16 critic weights next to the iter checkpoints (for search later)."""
         if args.priv_critic:
             assert critic is not None
             torch.save({k: v.half() if v.is_floating_point() else v for k, v in critic.state_dict().items()},
@@ -2196,18 +2075,15 @@ def main() -> None:
         torch.save(ckpt, args.out / "last.pt")
 
     def save_snap(it: int) -> None:
-        """Full-state snapshot for learning-curve exports: fp16 weights, loadable via load_state."""
         if args.save_every > 0 and it % args.save_every == 0:
             snap = {k: v.half() if v.is_floating_point() else v for k, v in model.state_dict().items()}
             torch.save(snap, args.out / f"snap-{it:04d}.pt")
 
     def save_curriculum() -> None:
-        """Write the tracker next to the checkpoints (resumable, auditable)."""
         if cur is not None and dist_rank == 0:
             cur.save(args.out / "curriculum.json")
 
     def evaluate(it: int) -> dict:
-        """Synchronous eval: save iter-NNNN.pt, run in-process, print + log the record."""
         ck = args.out / f"iter-{it:04d}.pt"
         torch.save(policy_state(model), ck)
         save_critic_pt()
@@ -2232,9 +2108,7 @@ def main() -> None:
         if recs:
             log.flush()
 
-    # ---- DDP (multi-GPU) per-iteration sync ---------------------------------
     def _ddp_sum(vals: list[float]) -> list[float]:
-        """All-reduce SUM of a list of floats (one collective; no-op single-process)."""
         if not is_dist:
             return list(vals)
         t = torch.tensor(vals, dtype=torch.float64, device=dev)
@@ -2242,10 +2116,6 @@ def main() -> None:
         return [float(x) for x in t.tolist()]
 
     def _ddp_league_sync(st: dict) -> None:
-        """Average league EMAs across ranks, then sum per-opponent games/wins in place.
-
-        Must run on every rank (collectives); only rank 0 logs the resulting global `st`.
-        """
         if not is_dist or league is None:
             return
         assert league is not None
@@ -2263,12 +2133,6 @@ def main() -> None:
                                "pfsp_w": round(probs.get(n, 0.0), 4)}
 
     def _ddp_checks(it: int, st: dict) -> None:
-        """Fail-loud checks across ranks: any rank's local trigger fails the job.
-
-        Local messages print on their own rank (torchrun interleaves all ranks' stdout
-        into train.txt); the ALERT comes from rank 0, then every rank exits non-zero.
-        Single-process calls the checks with `fail` directly (bit-identical).
-        """
         if not is_dist:
             if league is not None:
                 league_fail_checks(it, st, league, args.snap_every, args.league_size, fail)
@@ -2306,8 +2170,6 @@ def main() -> None:
 
         asev = AsyncEvaluator(_eval_cmd, args.out)
 
-    # Curriculum tracker / hint bank are set up with the VecEnv below; pre-initialized so
-    # evaluate(0) (which checkpoints the tracker) can run before that.
     cur = None
     hint = None
     starts: list = []
@@ -2318,8 +2180,6 @@ def main() -> None:
     if is_dist:
         distmod.barrier()
 
-    # rollout state: async collector owns the envs + trajectory bookkeeping
-    # (--envs/--rollout/--store/--threads are per rank; seeds offset by rank).
     N = args.envs
     vec = VecEnv(engine, train_decks, N, args.threads, seed=seed_rank)
     vec.set_max_decisions(args.max_decisions)
@@ -2351,7 +2211,7 @@ def main() -> None:
 
                 l_starts, l_meta = load_line_starts(args.line_starts)
                 line_meta = [None] * len(starts) + l_meta
-                if start_kinds is not None:  # line starts carry no MyCard kind: never counted as s1/s2/fresh
+                if start_kinds is not None:
                     start_kinds = start_kinds + [None] * len(l_starts)
                     assert start_teams is not None
                     start_teams = start_teams + [0] * len(l_starts)
@@ -2360,9 +2220,6 @@ def main() -> None:
         except (OSError, ValueError) as e:
             fail(f"cannot load starts ({args.dags_starts or args.dags_starts2}, {args.line_starts}): {e}")
         if int(args.learner_gauntlet) == 0:
-            # overfitting rule: DAGS episodes are not tracked by deck index (learner_ga cannot see them), so a start
-            # on a gauntlet deck would train the learner on it silently. data/cache/dags/starts.jsonl (2026-10-07)
-            # is 95% gauntlet-vs-gauntlet (ygo-agent teacher games); use starts-train.jsonl (NOTEBOOK 2026-10-08).
             g_mains = {tuple(sorted(d.main)) for d in g_decks}
             n_bad = sum(1 for f in start_files if f is not None
                         for l in Path(f).read_text().splitlines() if l.strip()
@@ -2373,9 +2230,6 @@ def main() -> None:
         group_n_dags = len(starts)
         plan_rng = np.random.default_rng(seed_rank + 0x4750)
         if args.group > 0:
-            # Synthetic fresh starts (empty prefix, mains pre-shuffled): a planned fresh group is the
-            # same initial state in every member. The pool is fixed once so plan indices stay stable;
-            # only the ~few groups that run per collect need distinct entries within a collect.
             from decklight.engine.cpp_env import fresh_start
 
             n_fresh = max(256, min(4096, 8 * max(1, N // args.group)))
@@ -2401,30 +2255,19 @@ def main() -> None:
                   f"{f' ({sum(m is not None for m in line_meta)} combo-line starts)' if line_meta else ''}", flush=True)
 
     def prepare_plan() -> None:
-        """Push the next grouped start plan (--group): K distinct starts, each repeated G times.
-
-        Called before the collector's first async reset and before every later collect. The plan is
-        sized to the episode starts one collect can produce (`--rollout` samples + one env per env
-        set), so it never exhausts mid-collect; an exhausted plan would leave group -1 and fail a
-        grouped run loud. Group ids are fresh per push (C++ monotonic counter), so a group
-        straddling a push can never merge with a later one.
-        """
         if args.group <= 0:
             return
         plan = build_start_plan(group_n_dags, group_n_fresh, args.rollout + N, args.group,
                                 args.dags_p, plan_rng)
         try:
             vec.set_start_plan(plan, args.group)
-        except (ValueError, IndexError, RuntimeError) as e:  # C++ range/invalid argument: fail the job here
+        except (ValueError, IndexError, RuntimeError) as e:
             fail(f"cannot push the grouped start plan: {e}")
         if dist_rank == 0:
             print(f"[group] start plan: {len(plan) // args.group} groups x {args.group} "
                   f"(dags {group_n_dags}, fresh {group_n_fresh})", flush=True)
 
     prepare_plan()
-    # Hint bank (offline successes found with the search's help): replay now (engine
-    # only), so a banked action that is illegal at replay fails the job here, not mid-run.
-    # (Flag-compatibility failures already raised before evaluate(0); only loads remain.)
     if args.hint_bank is not None:
         from decklight.rl.hints import load_bank
         from decklight.rl.ppo import model_keys
@@ -2439,7 +2282,6 @@ def main() -> None:
             print(f"[hint] {bank['rows']} games, {bank['n_decisions']} decisions "
                   f"from {args.hint_bank} (coef {args.hint_coef})", flush=True)
     elif args.hint_shards is not None:
-        # Human BC shards (--hint-shards): the obs are the model's inputs already, the target is train_bc's set loss.
         try:
             hsh = load_hint_shards(args.hint_shards, hist, known, observable)
         except (OSError, ValueError) as e:
@@ -2450,8 +2292,6 @@ def main() -> None:
             mb = sum(np.asarray(v).nbytes for v in hsh["obs"].values()) / 1e6
             print(f"[hint] {hsh['rows']} shards, {hsh['n_decisions']} human decisions "
                   f"from {args.hint_shards} (coef {args.hint_coef}, set target, {mb:.0f} MB obs)", flush=True)
-    # Pass-rate curriculum over the DAGS starts (Kolibri 3.2.2.5): weights are pushed
-    # to the VecEnv every --curric-every iterations (no push = uniform = bit-identical).
     cur = None
     if args.curric:
         if "start" not in vec.buf:
@@ -2460,10 +2300,9 @@ def main() -> None:
 
         bonus = {}
         if args.hint_start_bonus > 0:
-            assert hint is not None  # flag-compatibility checked before evaluate(0)
+            assert hint is not None
             bonus = {s: float(args.hint_start_bonus) for s in bank["start_ids"]
                      if 0 <= s < len(starts)}
-        # slots are (start, seat) pairs: slot = 2*start + seat (rollout.py fin_starts)
         bonus = {2 * s + seat: b for s, b in bonus.items() for seat in (0, 1)}
         cur = PassRate(2 * len(starts), eps=args.curric_eps, min_n=args.curric_min_n,
                        hint_bonus=bonus)
@@ -2490,13 +2329,13 @@ def main() -> None:
                   f"hint_bonus_starts={len(bonus)}", flush=True)
     store = SlotStore(args.store, gather(vec.buf, np.arange(1), hist, known, priv=bool(args.priv_critic), observable=observable),
                       vrpo=(args.adv == "vrpo"))
-    if hint is not None and args.hint_shards is not None:
-        # Fail loud before any game: the shard obs must be exactly what this policy reads (keys and shapes).
-        try:
-            check_hint_obs(hint, store)
-        except ValueError as e:
-            fail(f"--hint-shards {args.hint_shards}: {e}")
-    # --turn-window: the obs keys the human value net can read from the store.
+    if hint is not None:
+        if args.hint_shards is not None:
+            try:
+                check_hint_obs(hint, store)
+            except ValueError as e:
+                fail(f"--hint-shards {args.hint_shards}: {e}")
+        _preload_hint_to_gpu(hint, dev, args.precision, staging)
     turn_keys: list[str] = []
     tw_lo = tw_hi = 0
     if args.turn_window is not None:
@@ -2509,7 +2348,6 @@ def main() -> None:
     ext_zero = 0
     ext_last: dict = {}
     if args.ext_dir is not None:
-        # external episodes carry no VRPO pi/Q, no privileged codes, no hist_long/known (decklight.rl.remote)
         if args.adv != "gae" or args.priv_critic or hist or known or is_dist:
             fail2("--ext-dir needs --adv gae, no --priv-critic, a hist=0/known=False net, one process")
         ext_feed = ExtFeed(args.ext_dir)
@@ -2519,7 +2357,6 @@ def main() -> None:
               f"weights version {it0} published", flush=True)
 
     def ext_mix(it: int, finished: list) -> list:
-        """--ext-dir: add up to ext_quota external samples to this batch as finished learner trajectories."""
         nonlocal ext_zero, ext_last
         if ext_feed is None:
             return finished
@@ -2553,13 +2390,10 @@ def main() -> None:
     def ext_publish(it: int) -> None:
         if ext_feed is not None:
             publish_weights(model, args.ext_dir / "weights.pt", it)
+
     actor = critic_actor = None
     col_rng = rng
     if args.overlap:
-        # The collector runs in a background thread while the main thread updates `model`,
-        # so it forwards a private actor copy (synced after each update, never mid-collect).
-        # It also gets its own RNG: np Generators are not thread-safe and the main thread
-        # keeps using `rng` for minibatch permutations during the update.
         actor = copy.deepcopy(model).eval()
         if args.priv_critic:
             assert critic is not None
@@ -2570,11 +2404,11 @@ def main() -> None:
     if ga_mixed:
         try:
             vec.set_pool_count(len(pool_train))
-        except Exception as e:  # noqa: BLE001 - C++ range errors must fail the job here
+        except Exception as e:
             fail(f"bad train pool (pool {len(pool_train)} of {len(train_decks)} decks): {e}")
     try:
         vec.set_ga_share(args.ga_episode_share, ga_start, len(g_decks), ga_mixed)
-    except Exception as e:  # noqa: BLE001 - C++ range/share errors must fail the job here
+    except Exception as e:
         fail(f"bad gauntlet pool (--ga-episode-share {args.ga_episode_share}, "
              f"ga slice [{ga_start}, {ga_start + len(g_decks)})): {e}")
     if dist_rank == 0:
@@ -2582,8 +2416,6 @@ def main() -> None:
               f"{ga_start + len(g_decks)}) learner_gauntlet={args.learner_gauntlet} "
               f"ga_mixed={int(ga_mixed)}", flush=True)
     if seat_n is not None:
-        # every training game from the schedule: (FIRST list, SECOND list, deal seed); far more games than a run plays,
-        # and seat_check fails the job before it can run dry (an exhausted schedule idles the envs)
         _sr = np.random.default_rng(seed_rank + 0x5EA7)
         _k = SEAT_SCHEDULE_GAMES
         vec.set_schedule(list(zip(_sr.integers(0, seat_n[0], _k).tolist(),
@@ -2622,8 +2454,8 @@ def main() -> None:
             if not spath.is_file():
                 fail(f"--league-fixed {name!r}: {spath} missing")
             try:
-                fnet = load_opp(spath, emb, a).to(dev).eval()  # rollouts feed it cuda batches
-            except Exception as e:  # noqa: BLE001 - architecture mismatch must fail the job here
+                fnet = load_opp(spath, emb, a).to(dev).eval()
+            except Exception as e:
                 fail(f"--league-fixed {name!r}: cannot load {spath} with the --init architecture: {e}")
             for p in fnet.parameters():
                 p.requires_grad_(False)
@@ -2633,7 +2465,7 @@ def main() -> None:
             bpath = ROOT / spec["ckpt"]
             try:
                 bnet = load_opp(bpath, emb, a).to(dev).eval()
-            except Exception as e:  # noqa: BLE001 - architecture mismatch must fail the job here
+            except Exception as e:
                 fail(f"--deck-opps {spec['name']!r}: cannot load {bpath} with the --init architecture: {e}")
             for p_ in bnet.parameters():
                 p_.requires_grad_(False)
@@ -2650,8 +2482,6 @@ def main() -> None:
         except ValueError as e:
             fail2(str(e))
         if args.resume is not None and args.league_size > 0:
-            # snapshots were taken every --snap-every iterations, at the same iterations as the iter-NNNN.pt
-            # eval checkpoints (fp16 copies of the same weights); restore the newest --league-size
             snap_its = [k for k in range(args.snap_every, it0 + 1, args.snap_every)][-args.league_size:]
             for k in snap_its:
                 spath = args.resume / f"iter-{k:04d}.pt"
@@ -2695,7 +2525,6 @@ def main() -> None:
     curric_pushed = False
 
     def curric_record(finished, st: dict, it: int) -> None:
-        """Feed finished learner episodes into the PassRate tracker (fail on bad indices)."""
         if cur is None:
             return
         assert cur is not None
@@ -2712,7 +2541,6 @@ def main() -> None:
                 cur.record(fsti, 1.0 if rew > 0 else (0.5 if rew == 0 else 0.0))
 
     def curric_push(it: int, st: dict) -> None:
-        """Push fresh start weights every --curric-every iterations (PROGRESS line)."""
         nonlocal curric_pushed
         if cur is None or it % args.curric_every != 0:
             return
@@ -2730,8 +2558,6 @@ def main() -> None:
             print(f"[curriculum it {it}] seen {s['seen']}/{s['starts']} "
                   f"trainable {s['trainable']} solved {s['solved']} hopeless {s['hopeless']} "
                   f"ess {s['ess_share']}", flush=True)
-        # oversized start set (rl5league-20261008-1513: 27k slots, ~1 visit each): the pass rates never reach
-        # min_n, the weights stay uniform and the curriculum is inert; fail loud at it 40 instead of at the end
         if it == 40:
             n_ready = sum(1 for c in cur.n if c >= cur.min_n)
             n_seen = sum(1 for c in cur.n if c > 0)
@@ -2740,7 +2566,6 @@ def main() -> None:
                      f"games (too many --dags-starts for the run; subsample them)")
 
     def curric_check_push_seen(it: int, st: dict) -> None:
-        """After the first push, DAGS episodes must carry a start index (fail loud)."""
         if cur is None or not curric_pushed:
             return
         n_dags = sum(1 for f in st.get("fin_starts", []) if int(f) >= 0)
@@ -2750,7 +2575,6 @@ def main() -> None:
 
     def curric_filter(finished, fin_starts, slots: np.ndarray, adv: np.ndarray, ret: np.ndarray,
                       adv_n: np.ndarray, it: int):
-        """Drop zero-variance groups (solved K/K or hopeless 0/K starts) from the batch."""
         if cur is None or not args.curric_drop_solved:
             return slots, adv, ret, adv_n, 0
         assert cur is not None
@@ -2774,8 +2598,6 @@ def main() -> None:
     isw_floor_zero_streak = 0
 
     def seat_check(it: int, st: dict) -> None:
-        """--seat-decks: decks on the right seats, the learner on --learner-seat, schedule not near its end; adds the
-        learner's win rate and turn-2 win share (wins with the game over by turn 2) of this iteration's games to `st`."""
         if seat_n is None:
             return
         left = vec.remaining
@@ -2791,7 +2613,6 @@ def main() -> None:
         st["seat_win_t2"] = round(sum(g["turns"] <= 2 for g in won) / len(gl), 3)
 
     def win_explore_check(it: int, st: dict) -> None:
-        """--win-explore fail-loud: target windows exist and the IS weight is sane."""
         nonlocal isw_floor_zero_streak
         if args.win_explore <= 0.0 or it < 5:
             return
@@ -2826,12 +2647,10 @@ def main() -> None:
             curric_record(finished, st, it)
             curric_push(it, st)
             curric_check_push_seen(it, st)
-            # Start the next batch in the background (actor weights: one update behind
-            # after the first sync); the last --iters iteration has no next batch.
             task = None
             if not (args.iters and it >= args.iters):
                 prepare_plan()
-                task = CollectTask(col, args.rollout).start()
+                task = CollectTask(col, args.rollout, xfer_stream=staging.h2d_stream).start()
             vrpo_info: dict = {}
             target_stats: dict = {}
             batch_ok = True
@@ -2847,6 +2666,15 @@ def main() -> None:
                 if len(fgroup) != len(finished):
                     fail(f"iteration {it}: {len(finished)} finished trajectories but "
                          f"{len(fgroup)} group ids")
+            all_slots_pre = np.concatenate([np.array(s, np.int64) for s, _ in finished]) if finished else np.zeros(0, np.int64)
+            warm = it <= args.value_warmup
+            isw_all = store.isw[all_slots_pre] if (args.win_explore > 0 and len(all_slots_pre)) else None
+            pre_bundle = upload_iteration_batch(
+                store, all_slots_pre, np.zeros(len(all_slots_pre), np.float32), np.zeros(len(all_slots_pre), np.float32), dev,
+                kl_coef=args.kl_coef, precision=args.precision, max_upload_gb=args.max_upload_gb,
+                staging=staging, priv_critic=bool(args.priv_critic), isw=isw_all,
+            ) if len(all_slots_pre) else None
+            obs_gpu_iter = pre_bundle["obs_dev"] if (pre_bundle and pre_bundle["upload_once"]) else None
             rep_sr = None
             if args.repeat_cost > 0:
                 try:
@@ -2855,7 +2683,11 @@ def main() -> None:
                     fail(f"iteration {it}: --repeat-cost: {e}")
             if conc_net is not None:
                 try:
-                    rep_sr = add_step_rewards(rep_sr, conc_rewards_batch(store, finished, conc_net, args.conc_coef, dev, target_stats))
+                    rep_sr = add_step_rewards(
+                        rep_sr,
+                        conc_rewards_batch(store, finished, conc_net, args.conc_coef, dev, target_stats,
+                                           obs_gpu=obs_gpu_iter, staging=staging),
+                    )
                 except (RuntimeError, ValueError) as e:
                     fail(f"iteration {it}: --conc-shape: {e}")
             try:
@@ -2865,13 +2697,15 @@ def main() -> None:
                     assert turn_net is not None
                     slots, adv, ret, adv_n = grpo_batch(
                         store, finished, fbound, fgroup,
-                        turn_boundary_values(store, fbound, turn_net, turn_keys, dev),
+                        turn_boundary_values(store, fbound, turn_net, turn_keys, dev,
+                                             obs_gpu=obs_gpu_iter, staging=staging),
                         tw_lo, tw_hi, target_stats, step_rewards=rep_sr,
                         min_std=args.grpo_min_std, group_size=args.group)
                 elif turn_net is not None:
                     slots, adv, ret, adv_n = turn_window_batch(
                         store, finished, fbound,
-                        turn_boundary_values(store, fbound, turn_net, turn_keys, dev),
+                        turn_boundary_values(store, fbound, turn_net, turn_keys, dev,
+                                             obs_gpu=obs_gpu_iter, staging=staging),
                         args.lam, tw_lo, tw_hi, target_stats, step_rewards=rep_sr)
                 else:
                     slots, adv, ret, adv_n = gae_batch(store, finished, args.lam,
@@ -2902,14 +2736,22 @@ def main() -> None:
             dfail_if_any(len(slots) == 0, lambda: f"iteration {it}: collected 0 samples")
             adv_keep, adv_thr = None, None
             if args.adv_filter_q > 0 and len(slots):
-                # after the curriculum filter, so the mask aligns with the final slots
                 adv_keep, adv_thr = adv_filter_keep(adv, args.adv_filter_q, args.adv_filter_min)
                 _n_keep = int(adv_keep.sum())
                 if _n_keep < 0.01 * len(slots) or _n_keep > 0.99 * len(slots):
                     print(f"ALERT adv_filter: kept {_n_keep} of {len(slots)} samples "
                           f"(thr {adv_thr:.6g})", flush=True)
-            warm = it <= args.value_warmup
             isw_np = store.isw[slots] if args.win_explore > 0 else None
+            if pre_bundle and pre_bundle["upload_once"] and len(slots) == len(all_slots_pre) and np.array_equal(slots, all_slots_pre):
+                pre_bundle["adv_dev"] = staging.upload_tensor("batch_adv", adv_n)
+                pre_bundle["ret_dev"] = staging.upload_tensor("batch_ret", ret)
+                if adv_keep is not None:
+                    pre_bundle["keep_dev"] = staging.upload_tensor("batch_keep", adv_keep)
+                if isw_np is not None:
+                    pre_bundle["isw_dev"] = staging.upload_tensor("batch_isw", isw_np)
+                use_pre = pre_bundle
+            else:
+                use_pre = None
             upd_ok = True
             upd_err = ""
             try:
@@ -2921,12 +2763,17 @@ def main() -> None:
                     compile=args.compile, critic=critic, copt=copt,
                     priv_critic=bool(args.priv_critic), adv=args.adv, upd_critic=upd_critic,
                     kl_win_mult=args.kl_win_mult,
-                    hint=hint, adv_keep=adv_keep, isw=isw_np)
-            except RuntimeError as e:  # includes CUDA OOM: report the real error (stage P3 full run 1 said "non-finite")
+                    hint=hint, adv_keep=adv_keep, isw=isw_np,
+                    staging=staging, preuploaded=use_pre)
+            except RuntimeError as e:
                 upd_ok = False
                 upd_err = f"{type(e).__name__}: {str(e)[:300]}"
                 agg_mean, t_update = {}, 0.0
             dfail_if_any(not upd_ok, lambda e=upd_err: f"iteration {it}: update failed ({e})")
+            del use_pre, pre_bundle, obs_gpu_iter
+            if dev.type == "cuda" and it % 20 == 0:
+                staging.clear()
+                torch.cuda.empty_cache()
             if is_dist and it == 1:
                 check_params_match("iteration 1")
             note_qev(it, agg_mean, warm)
@@ -2964,7 +2811,6 @@ def main() -> None:
             dfail_if_any(_kl_zero,
                          lambda: f"iteration {it}: kl_bc exactly 0.0 with --kl-coef {args.kl_coef}")
             dt = time.time() - t_it
-            # Global numbers for rank 0's log line (one SUM collective + sps min/max).
             _sps_local = len(slots) / max(dt, 1e-9)
             if is_dist:
                 _lkeys = sorted(agg_mean)
@@ -3000,8 +2846,6 @@ def main() -> None:
                  _g_vbrier, _g_vn, _g_vobrier, _g_von,
                  _g_div_num, _g_div_n, _g_lines, _g_top_num, _g_line_n) = _cs
                 _g_adv_std, _g_ret_mean = _gstd, _g_sumret / max(_g_nret, 1)
-                # Diversity across ranks is approximate (entropy/top_share are rank-weighted means,
-                # distinct is summed); single-process is exact.
                 _g_div = _g_div_num / max(_g_div_n, 1)
                 _g_top = _g_top_num / max(_g_line_n, 1)
                 _sps_min = distmod.min_scalar(_sps_local, dev)
@@ -3049,7 +2893,6 @@ def main() -> None:
                     "train_vs_bc_sampled": round(_g_bcw / max(_g_bcg, 1), 3), "bc_games": _g_bcg,
                     "dags_games": _g_dg, "dags_wr": round(_g_dw / max(_g_dg, 1), 3),
                     "dags_bad": st["dags_bad"], **ext_last,
-                    # rank-local under DDP (combo-line opponents, gauntlet episodes)
                     **{k: st[k] for k in ("line_games", "line_wr", "line_followed", "line_broken", "line_broken0", "line_completed",
                                           "ga_games", "deck_opp_games", "deck_opp_wr", "seat_games", "seat_wr", "seat_win_t2",
                                           "start_s1_wr", "start_s1_n", "start_s2_wr", "start_s2_n", "fresh_wr", "fresh_n") if k in st},
@@ -3115,17 +2958,16 @@ def main() -> None:
                         ck = args.out / f"iter-{it:04d}.pt"
                         torch.save(policy_state(model), ck)
                         save_critic_pt()
-                        if dev.type == "cuda":  # the eval subprocess loads 2 nets on the same GPU: give back the update's
-                            torch.cuda.empty_cache()  # cached blocks first (A10 it 80 eval OOM, NOTEBOOK 2026-10-07 12:20)
+                        if dev.type == "cuda":
+                            torch.cuda.empty_cache()
                         if asev.maybe_start(it, ck):
                             eval_started.add(it)
                         else:
                             print(f"[eval it {it}] skipped (previous eval running)", flush=True)
                 if is_dist and args.eval_mode == "sync":
-                    distmod.barrier()  # other ranks wait while rank 0 evaluates
+                    distmod.barrier()
             if out_of_time:
                 if task is not None:
-                    # Speculatively collected one batch too many: discard it, free its slots.
                     for s, _ in pending[0]:
                         store.release(s)
                 if args.eval_mode == "async" and dist_rank == 0:
@@ -3133,7 +2975,7 @@ def main() -> None:
                     relay(asev.poll())
                     relay(asev.wait())
                     if it not in recorded and it not in eval_started:
-                        evaluate(it)  # final eval was skipped: run it blocking so it is never missing
+                        evaluate(it)
                         recorded.add(it)
                         eval_started.add(it)
                 break
@@ -3142,7 +2984,7 @@ def main() -> None:
     while not args.overlap:
         it += 1
         if it > 1:
-            prepare_plan()  # the first collect uses the plan pushed before the collector reset
+            prepare_plan()
         t_it = time.time()
         if grpo_pending is not None:
             finished, st = col.collect(args.rollout, min_complete_groups=1,
@@ -3161,8 +3003,6 @@ def main() -> None:
         curric_push(it, st)
         curric_check_push_seen(it, st)
 
-        # GAE per finished seat trajectory, then PPO epochs
-        # (VRPO: expected-SARSA(λ) targets from the stored rollout-time π/Q instead)
         vrpo_info2: dict = {}
         target_stats2: dict = {}
         batch_ok2 = True
@@ -3180,6 +3020,15 @@ def main() -> None:
             if len(fgroup2) != len(finished):
                 fail(f"iteration {it}: {len(finished)} finished trajectories but "
                      f"{len(fgroup2)} group ids")
+        all_slots_pre2 = np.concatenate([np.array(s, np.int64) for s, _ in finished]) if finished else np.zeros(0, np.int64)
+        warm = it <= args.value_warmup
+        isw_all2 = store.isw[all_slots_pre2] if (args.win_explore > 0 and len(all_slots_pre2)) else None
+        pre_bundle2 = upload_iteration_batch(
+            store, all_slots_pre2, np.zeros(len(all_slots_pre2), np.float32), np.zeros(len(all_slots_pre2), np.float32), dev,
+            kl_coef=args.kl_coef, precision=args.precision, max_upload_gb=args.max_upload_gb,
+            staging=staging, priv_critic=bool(args.priv_critic), isw=isw_all2,
+        ) if len(all_slots_pre2) else None
+        obs_gpu_iter2 = pre_bundle2["obs_dev"] if (pre_bundle2 and pre_bundle2["upload_once"]) else None
         rep_sr2 = None
         if args.repeat_cost > 0:
             try:
@@ -3188,7 +3037,11 @@ def main() -> None:
                 fail(f"iteration {it}: --repeat-cost: {e}")
         if conc_net is not None:
             try:
-                rep_sr2 = add_step_rewards(rep_sr2, conc_rewards_batch(store, finished, conc_net, args.conc_coef, dev, target_stats2))
+                rep_sr2 = add_step_rewards(
+                    rep_sr2,
+                    conc_rewards_batch(store, finished, conc_net, args.conc_coef, dev, target_stats2,
+                                       obs_gpu=obs_gpu_iter2, staging=staging),
+                )
             except (RuntimeError, ValueError) as e:
                 fail(f"iteration {it}: --conc-shape: {e}")
         try:
@@ -3196,7 +3049,8 @@ def main() -> None:
                 slots, adv, ret, adv_n, vrpo_info2 = vrpo_targets_batch(store, finished, args.lam)
             elif args.adv == "grpo":
                 assert turn_net is not None and grpo_pending is not None
-                vb2 = turn_boundary_values(store, fbound2, turn_net, turn_keys, dev)
+                vb2 = turn_boundary_values(store, fbound2, turn_net, turn_keys, dev,
+                                           obs_gpu=obs_gpu_iter2, staging=staging)
                 records = [{
                     "slots": s, "rew": float(rew), "bound": entry, "gid": int(fgroup2[j]),
                     "sr": None if rep_sr2 is None else rep_sr2[j],
@@ -3220,14 +3074,15 @@ def main() -> None:
                         step_rewards=None if rep_sr2 is None
                         else [rec["sr"] for rec in grpo_used2],
                         min_std=args.grpo_min_std, group_size=args.group)
-                else:  # collect guarantees a complete group; empty only before the first finish
+                else:
                     slots = np.zeros(0, np.int64)
                     adv = ret = adv_n = np.zeros(0, np.float32)
                 target_stats2.update(pstats)
             elif turn_net is not None:
                 slots, adv, ret, adv_n = turn_window_batch(
                     store, finished, fbound2,
-                    turn_boundary_values(store, fbound2, turn_net, turn_keys, dev),
+                    turn_boundary_values(store, fbound2, turn_net, turn_keys, dev,
+                                         obs_gpu=obs_gpu_iter2, staging=staging),
                     args.lam, tw_lo, tw_hi, target_stats2, step_rewards=rep_sr2)
             else:
                 slots, adv, ret, adv_n = gae_batch(store, finished, args.lam,
@@ -3263,14 +3118,22 @@ def main() -> None:
         dfail_if_any(len(slots) == 0, lambda: f"iteration {it}: collected 0 samples")
         adv_keep, adv_thr = None, None
         if args.adv_filter_q > 0 and len(slots):
-            # after the curriculum filter, so the mask aligns with the final slots
             adv_keep, adv_thr = adv_filter_keep(adv, args.adv_filter_q, args.adv_filter_min)
             _n_keep = int(adv_keep.sum())
             if _n_keep < 0.01 * len(slots) or _n_keep > 0.99 * len(slots):
                 print(f"ALERT adv_filter: kept {_n_keep} of {len(slots)} samples "
                       f"(thr {adv_thr:.6g})", flush=True)
-        warm = it <= args.value_warmup
         isw_np = store.isw[slots] if args.win_explore > 0 else None
+        if pre_bundle2 and pre_bundle2["upload_once"] and len(slots) == len(all_slots_pre2) and np.array_equal(slots, all_slots_pre2):
+            pre_bundle2["adv_dev"] = staging.upload_tensor("batch_adv", adv_n)
+            pre_bundle2["ret_dev"] = staging.upload_tensor("batch_ret", ret)
+            if adv_keep is not None:
+                pre_bundle2["keep_dev"] = staging.upload_tensor("batch_keep", adv_keep)
+            if isw_np is not None:
+                pre_bundle2["isw_dev"] = staging.upload_tensor("batch_isw", isw_np)
+            use_pre2 = pre_bundle2
+        else:
+            use_pre2 = None
         upd_ok2 = True
         upd_err2 = ""
         try:
@@ -3281,18 +3144,21 @@ def main() -> None:
                 warm=warm, precision=args.precision, max_upload_gb=args.max_upload_gb,
                 compile=args.compile, critic=critic, copt=copt,
                 priv_critic=bool(args.priv_critic), adv=args.adv, upd_critic=upd_critic,
-                hint=hint, adv_keep=adv_keep, isw=isw_np, kl_win_mult=args.kl_win_mult)
-        except RuntimeError as e:  # includes CUDA OOM: report the real error
+                hint=hint, adv_keep=adv_keep, isw=isw_np, kl_win_mult=args.kl_win_mult,
+                staging=staging, preuploaded=use_pre2)
+        except RuntimeError as e:
             upd_ok2 = False
             upd_err2 = f"{type(e).__name__}: {str(e)[:300]}"
             agg_mean, t_update = {}, 0.0
         dfail_if_any(not upd_ok2, lambda e=upd_err2: f"iteration {it}: update failed ({e})")
+        del use_pre2, pre_bundle2, obs_gpu_iter2
+        if dev.type == "cuda" and it % 20 == 0:
+            staging.clear()
+            torch.cuda.empty_cache()
         if is_dist and it == 1:
             check_params_match("iteration 1")
         note_qev(it, agg_mean, warm)
         if grpo_pending is not None:
-            # Release exactly the trajectories used or expired this iteration; incomplete groups
-            # stay in the store until they complete or age out (released once, here).
             for rec in grpo_used2 + grpo_expired2:
                 store.release(rec["slots"])
         else:
@@ -3387,7 +3253,6 @@ def main() -> None:
                 "train_vs_bc_sampled": round(_g_bcw / max(_g_bcg, 1), 3), "bc_games": _g_bcg,
                 "dags_games": _g_dg, "dags_wr": round(_g_dw / max(_g_dg, 1), 3),
                 "dags_bad": st["dags_bad"], **ext_last,
-                # rank-local under DDP (combo-line opponents, gauntlet episodes)
                 **{k: st[k] for k in ("line_games", "line_wr", "line_followed", "line_broken", "line_broken0", "line_completed",
                                       "ga_games", "deck_opp_games", "deck_opp_wr", "seat_games", "seat_wr", "seat_win_t2",
                                       "start_s1_wr", "start_s1_n", "start_s2_wr", "start_s2_n", "fresh_wr", "fresh_n") if k in st},
@@ -3401,21 +3266,21 @@ def main() -> None:
                 "adv_std": round(float(_g_adv_std), 3), "ret_mean": round(float(_g_ret_mean), 3),
                 "dps": round(_g_dec / t_roll), "rollout_s": round(t_roll, 1), "iter_s": round(dt, 1),
                 "t_env": round(st["t_env"], 1), "t_fwd": round(st["t_fwd"], 1),
-                    "update_s": round(t_update, 1), "sps": round(_g_samples / dt, 1),
-                    "store_free": store.free, "hours": round((time.time() - t_train) / 3600, 3),
-                    **({"world_size": dist_world, "sps_min": round(_sps_min, 1),
-                        "sps_max": round(_sps_max, 1)} if is_dist else {}),
-                    **({"vbar_mean": round(vrpo_info2["vbar_mean"], 4),
-                        "adv_diff": round(vrpo_info2["adv_diff"], 4)} if vrpo_info2 else {}),
-                    **({"league": st["league"], "t_ga": round(st["t_ga"], 1)} if league is not None else {}),
-                    **{k: st[k] for k in (
-                        "win_rows", "win_explored", "win_act_argmax", "isw_mean",
-                        "isw_floored_mean", "isw_floored_share") if k in st},
-                    **target_stats2,
-                    **{k: round(v, 4) for k, v in agg_mean.items()},
-                    **({"adv_keep": round(float(adv_keep.mean()), 4),
-                        "adv_thr": round(float(adv_thr), 4)} if adv_keep is not None else {}),
-                }  # fmt: skip
+                "update_s": round(t_update, 1), "sps": round(_g_samples / dt, 1),
+                "store_free": store.free, "hours": round((time.time() - t_train) / 3600, 3),
+                **({"world_size": dist_world, "sps_min": round(_sps_min, 1),
+                    "sps_max": round(_sps_max, 1)} if is_dist else {}),
+                **({"vbar_mean": round(vrpo_info2["vbar_mean"], 4),
+                    "adv_diff": round(vrpo_info2["adv_diff"], 4)} if vrpo_info2 else {}),
+                **({"league": st["league"], "t_ga": round(st["t_ga"], 1)} if league is not None else {}),
+                **{k: st[k] for k in (
+                    "win_rows", "win_explored", "win_act_argmax", "isw_mean",
+                    "isw_floored_mean", "isw_floored_share") if k in st},
+                **target_stats2,
+                **{k: round(v, 4) for k, v in agg_mean.items()},
+                **({"adv_keep": round(float(adv_keep.mean()), 4),
+                    "adv_thr": round(float(adv_thr), 4)} if adv_keep is not None else {}),
+            }  # fmt: skip
             print(json.dumps(rec), flush=True)
             if league is not None:
                 print(league_line(it, st), flush=True)
@@ -3452,28 +3317,27 @@ def main() -> None:
                     ck = args.out / f"iter-{it:04d}.pt"
                     torch.save(policy_state(model), ck)
                     save_critic_pt()
-                    if dev.type == "cuda":  # the eval subprocess loads 2 nets on the same GPU: give back the update's
-                        torch.cuda.empty_cache()  # cached blocks first (A10 it 80 eval OOM, NOTEBOOK 2026-10-07 12:20)
+                    if dev.type == "cuda":
+                        torch.cuda.empty_cache()
                     if asev.maybe_start(it, ck):
                         eval_started.add(it)
                     else:
                         print(f"[eval it {it}] skipped (previous eval running)", flush=True)
             if is_dist and args.eval_mode == "sync":
-                distmod.barrier()  # other ranks wait while rank 0 evaluates
+                distmod.barrier()
         if out_of_time:
             if args.eval_mode == "async" and dist_rank == 0:
                 assert asev is not None
                 relay(asev.poll())
                 relay(asev.wait())
                 if it not in recorded and it not in eval_started:
-                    evaluate(it)  # final eval was skipped: run it blocking so it is never missing
+                    evaluate(it)
                     recorded.add(it)
                     eval_started.add(it)
             break
     if dist_rank == 0:
         print(f"done: {it} iterations, {tot['games']} games, {tot['decisions']} decisions, "
               f"{(time.time() - t_start) / 3600:.2f} h", flush=True)  # fmt: skip
-        # run 1438 hung after "done" with 2 threads spinning: name what can keep the interpreter alive
         alive = [f"{t.name}{'' if t.daemon else ' (non-daemon)'}" for t in threading.enumerate()
                  if t is not threading.main_thread()]
         print(f"threads alive at exit: {alive}", flush=True)
