@@ -9,7 +9,6 @@ pub mod filter;
 pub mod host;
 pub mod inverse;
 pub mod log;
-pub mod match_memory;
 pub mod protocol;
 pub mod record;
 pub mod yrp;
