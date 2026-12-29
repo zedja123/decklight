@@ -1,6 +1,8 @@
 """Side plans: the fit finds a planted effect, never invents one, and matches side and start as on Multirole."""
 
 import importlib.util
+import json
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -98,3 +100,37 @@ def test_seat_choice():
 
 def test_after_a_draw_the_other_player_starts():
     assert [d[2] for d in play((S.NEVER, S.NEVER), [None, None, None], start=1)] == [1, 0, 1]
+
+
+def seat_choice(tmp_path, monkeypatch, rows, *flags):
+    """`second` of the plans that `rows` give, for decks a and b."""
+    from decklight.web.view import DB
+
+    monkeypatch.setattr(DB, "names", lambda: {c: str(c) for c in [*SIDE, *MAIN]})
+    (tmp_path / "train-0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    monkeypatch.setattr(side_deck, "load", lambda names: {n: (None, SIDE, MAIN) for n in names})
+    seen = []
+    monkeypatch.setattr(side_deck, "run", seen.append)
+    monkeypatch.setattr(sys, "argv", ["side_deck.py", "run", "--keep", str(tmp_path), "--work", str(tmp_path),
+                                      "--decks", "a,b", "--min-pairs", "1", *flags])
+    side_deck.main()
+    side_deck.make_plans(seen[0], final=True)
+    return json.loads((tmp_path / "final.json").read_text())["second"]
+
+
+def test_seat_choice_ignores_the_random_training_swaps_by_default(tmp_path, monkeypatch):
+    # Unsided, going first wins 60%; the random swaps lose every duel that goes first.
+    rows = [{"seed": i, "deck": "a", "opp": "b", "first": i % 2 == 0, "osided": False, "arm": arm,
+             "swaps": [(1, 11)] if arm else [], "turns": 5, "cut": False,
+             "win": (0.0 if i % 2 == 0 else 1.0) if arm else float((i // 2 % 5 < 3) == (i % 2 == 0))}
+            for i in range(400) for arm in range(3)]
+    assert seat_choice(tmp_path, monkeypatch, rows) == []
+    assert ["a", "b"] in seat_choice(tmp_path, monkeypatch, rows, "--seat-mode", "post-side")
+
+
+def test_seat_choice_counts_deals_not_arms(tmp_path, monkeypatch):
+    # 20 deals per seat with five arms each are 20 observations: too few to choose the second seat.
+    rows = [{"seed": i, "deck": "a", "opp": "b", "first": i % 2 == 0, "osided": False, "arm": arm,
+             "swaps": [(1, 11)] if arm else [], "turns": 5, "cut": False, "win": float(i % 2 or i % 4 == 0)}
+            for i in range(40) for arm in range(6)]
+    assert seat_choice(tmp_path, monkeypatch, rows, "--seat-mode", "post-side") == []
