@@ -110,6 +110,20 @@ def load_train_rows(work, cache_dir=""):
 
 # ---- duel process ----
 
+def visible(buf, live):
+    """(game, seat, card, copies) of every opponent card that the seats to act can name now: their cards on the field, in
+    the GY and banished, face-up Extra Deck and revealed hand cards, also ours that they own. No tokens, and no Xyz
+    materials, whose owner is not in the observation. The room client keeps the same (edopro/match_memory)."""
+    rows = buf["cards"][live]
+    code, owner, where = rows[:, :, 0], rows[:, :, 4], rows[:, :, 1]
+    shown = buf["card_mask"][live] & (code != 0) & (owner == 1) & (where != 8) & (rows[:, :, 7] & 0x4000 == 0)
+    held = buf["card_known"][live] == 1  # a hidden hand card that was shown before
+    code = np.where(held, buf["known_code"][live], code)
+    i, j = np.nonzero(shown | (held & (code != 0)))
+    key, n = np.unique(np.stack([buf["game"][live][i], buf["player"][live][i], code[i, j]]), axis=1, return_counts=True)
+    return zip(*key.tolist(), n.tolist())
+
+
 class Player:
     """The policy on both sides of many duels at once."""
 
@@ -125,14 +139,17 @@ class Player:
         self.engine, self.envs = Engine(), envs
         self.policy = BCPolicy(ckpt_path, emb_path, threads=1, device=device)
         self.base = BCPolicy(Path(base), emb_path, threads=1, device=device) if base else None
+        self.seen = []
 
-    def play(self, games, trained=None):
+    def play(self, games, trained=None, watch=False):
         """games: (first deck, second deck, seed). -> (winning seat or None, turns, cut at the decision cap) each.
 
-        trained: per game, the seats that `ckpt` plays; `base` plays the others. None = `ckpt` plays every seat."""
+        trained: per game, the seats that `ckpt` plays; `base` plays the others. None = `ckpt` plays every seat.
+        watch: keep in self.seen, per game and seat, the opponent's cards that the seat saw (`visible`)."""
         from decklight.engine.cpp_env import VecEnv
         from decklight.eval.loopguard import LoopGuard
 
+        self.seen = [({}, {}) for _ in games]
         if not games:  # every match of a batch ended 2-0
             return []
 
@@ -163,6 +180,10 @@ class Player:
             collect()
             live = np.ascontiguousarray(ready[buf["player"][ready] != -1])
             if len(live):
+                if watch:
+                    for g, p, c, k in visible(buf, live):
+                        have = self.seen[g][p]
+                        have[c] = max(have.get(c, 0), k)
                 if by_ckpt is None:
                     vec.send(live, self.policy(buf, live))
                 else:
@@ -386,7 +407,8 @@ def report(a):
 
 # ---- the whole run ----
 
-def run(a):
+def run(a, script=__file__, fit=make_plans, report=report, extra=()):
+    """script, fit, report, extra: another program with the same worker arguments and file names (side_model.py)."""
     work, keep = Path(a.work), Path(a.keep)
     work.mkdir(parents=True, exist_ok=True)
     keep.mkdir(parents=True, exist_ok=True)
@@ -420,11 +442,12 @@ def run(a):
         env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
 
         def start(k):
-            cmd = [sys.executable, __file__, "worker", "--phase", name, "--tag", f"{sid}-{k}", "--work", str(work), "--decks", a.decks,
+            cmd = [sys.executable, script, "worker", "--phase", name, "--tag", f"{sid}-{k}", "--work", str(work), "--decks", a.decks,
                    "--device", a.device, "--envs", str(a.envs), "--deals", str(a.deals), "--limit", str(a.limit),
                    "--ckpt", a.ckpt, "--emb", a.emb]
             cmd += ["--focus", a.focus] if a.focus else []
             cmd += ["--base-ckpt", a.base_ckpt] if a.base_ckpt else []
+            cmd += extra
             return subprocess.Popen(cmd, env=env, stderr=open(work / "worker-errors.log", "a"))
 
         procs, bad, stuck = [start(k) for k in range(a.procs)], 0, 0
@@ -462,13 +485,13 @@ def run(a):
         say(f"{name} done: {count(name) - n0} rows in {(time.time() - t) / 60:.0f} minutes")
 
     say(f"decks {a.decks}; {a.procs} processes on {a.device}; so far {state}")
-    phase("train", a.hours, a.every, lambda: "plans: " + make_plans(a))
+    phase("train", a.hours, a.every, lambda: "plans: " + fit(a))
     if not (work / "final.json").exists():
-        say("final plans: " + make_plans(a, final=True))
+        say("final plans: " + fit(a, final=True))
         if not (work / "final.json").exists():
             raise SystemExit("no final plans")
         save()
-        for e in json.loads((work / "final.json").read_text())["contexts"]:
+        for e in json.loads((work / "final.json").read_text()).get("contexts", []):
             if e["best"]:
                 say(f"  {e['deck']} against {e['opp']}, going {'first' if e['first'] else 'second'}: in {e['in']} out {e['out']} "
                     f"({100 * e['gain']:+.1f} +- {100 * e['se']:.1f} pp)")
