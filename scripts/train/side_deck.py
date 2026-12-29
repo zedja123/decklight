@@ -6,6 +6,11 @@
 everything to --keep. Started again with the same --keep it goes on where it stopped. After the training hours the plans
 are frozen and tested on deals that were never trained on; `report` prints that test again.
 
+One deck (`--focus D.ydk --decks a.ydk,b.ydk,...`): only duels between that deck and the others are played, and the
+opponents learn to side against it too. With `--base-ckpt` the test compares two bots on the same matches: that bot,
+which does not side, against `--ckpt` without and with the plans. The opponents are played by --base-ckpt and side.
+scripts/train/match_specialist.py runs this together with the deck's fine-tune.
+
 Training: one deal is played by the unsided deck and by 5 side plans, in the same seat, so each plan is compared with not
 siding. Half of the deals are against an opponent who sides with its own current plan.
 Test: see `Match` below. Method and earlier results: docs/design/side-deck.md.
@@ -36,18 +41,41 @@ DECKS = ("branded,ryzeal-mitsurugi-meta1,kewl-tune-meta1,sky-striker-meta1,radia
 ARMS = 6
 SEEDS = {"train": (0, 2_000_000_000), "test": (2_000_000_000, 4_000_000_000)}  # so no test deal was trained on
 CELLS = [(0, 0), (1, 0), (0, 1), (2, 0), (0, 2), (2, 2)]  # strategies of the two players, S.NEVER etc.
+BASE, TRAINED = 0, 1
+FOCUS_CELLS = [(0, 2, BASE), (0, 2, TRAINED), (1, 2, TRAINED), (2, 2, TRAINED)]  # and who plays the focus deck
+
+
+def deck_file(name):
+    """A .ydk path, or a name in decks/pool."""
+    return Path(name) if str(name).endswith(".ydk") else ROOT / f"decks/pool/{name}.ydk"
+
+
+def lists(a):
+    """All decks of the run, the focus deck first."""
+    names = [n for n in a.decks.split(",") if n]
+    return [a.focus, *(n for n in names if n != a.focus)] if a.focus else names
 
 
 def load(names):
-    """name -> (deck, side deck cards that go to the main deck, main deck)."""
+    """name (of a path: the file's name) -> (deck, side deck cards that go to the main deck, main deck)."""
     from decklight.web.view import DB
 
     stats = DB.stats()
     out = {}
     for n in names:
-        d = load_ydk(ROOT / f"decks/pool/{n}.ydk")
-        out[n] = (d, Counter(c for c in d.side if not stats[c][5] & S.EXTRA_TYPES), Counter(d.main))
+        d, key = load_ydk(deck_file(n)), deck_file(n).stem
+        if key in out:
+            raise SystemExit(f"two decks are named {key}")
+        out[key] = (d, Counter(c for c in d.side if not stats[c][5] & S.EXTRA_TYPES), Counter(d.main))
     return out
+
+
+def draw_pair(names, focus, rng):
+    """Two different decks; with a focus deck it is always one of them, on either side."""
+    if not focus:
+        return rng.sample(names, 2)
+    pair = [focus, rng.choice([n for n in names if n != focus])]
+    return pair if rng.random() < 0.6 else pair[::-1]  # 60% of the deals compare the focus deck's own plans
 
 
 def rows(pattern):
@@ -85,7 +113,7 @@ def load_train_rows(work, cache_dir=""):
 class Player:
     """The policy on both sides of many duels at once."""
 
-    def __init__(self, device, envs, ckpt=None, emb=None):
+    def __init__(self, device, envs, ckpt=None, emb=None, base=None):
         import torch
 
         from decklight.engine.duel import Engine
@@ -96,16 +124,22 @@ class Player:
         torch.set_num_threads(1)
         self.engine, self.envs = Engine(), envs
         self.policy = BCPolicy(ckpt_path, emb_path, threads=1, device=device)
+        self.base = BCPolicy(Path(base), emb_path, threads=1, device=device) if base else None
 
-    def play(self, games):
-        """games: (first deck, second deck, seed). -> (winning seat or None, turns, cut at the decision cap) each."""
+    def play(self, games, trained=None):
+        """games: (first deck, second deck, seed). -> (winning seat or None, turns, cut at the decision cap) each.
+
+        trained: per game, the seats that `ckpt` plays; `base` plays the others. None = `ckpt` plays every seat."""
         from decklight.engine.cpp_env import VecEnv
         from decklight.eval.loopguard import LoopGuard
 
         if not games:  # every match of a batch ended 2-0
             return []
 
-        self.policy.guard = LoopGuard()  # nothing remembered from the last batch, so a duel does not depend on it
+        for p in (self.policy, self.base):
+            if p is not None:
+                p.guard = LoopGuard()  # nothing remembered from the last batch, so a duel does not depend on it
+        by_ckpt = None if trained is None else np.array([[s in t for s in (0, 1)] for t in trained])
         ids, decks, sched = {}, [], []
         for d0, d1, seed in games:
             for d in (d0, d1):
@@ -129,7 +163,14 @@ class Player:
             collect()
             live = np.ascontiguousarray(ready[buf["player"][ready] != -1])
             if len(live):
-                vec.send(live, self.policy(buf, live))
+                if by_ckpt is None:
+                    vec.send(live, self.policy(buf, live))
+                else:
+                    ours, act = by_ckpt[buf["game"][live], buf["player"][live]], np.zeros(len(live), np.int32)
+                    for mask, policy in ((ours, self.policy), (~ours, self.base)):
+                        if mask.any():
+                            act[mask] = policy(buf, live[mask])
+                    vec.send(live, act)
             elif vec.remaining == 0 or len(ready) == 0:
                 break
         collect()
@@ -156,12 +197,12 @@ def read_plans(path):
         c: [[tuple(s) for s in d] for d in e["draws"]] for c, e in ctx.items()}
 
 
-def train_batch(player, cards, plans, rng, deals):
+def train_batch(player, cards, plans, rng, deals, focus=None):
     names = list(cards)
     sided = lambda n, swaps: replace(cards[n][0], main=tuple(S.apply_swaps(cards[n][0].main, swaps)))
     games, meta = [], []
     for _ in range(deals):
-        me, opp = rng.sample(names, 2)
+        me, opp = draw_pair(names, focus, rng)
         first, seed = rng.random() < 0.5, rng.randrange(*SEEDS["train"])
         osided = plans is not None and rng.random() < 0.5
         them = sided(opp, plans[0].swaps.get((opp, me, not first), [])) if osided else cards[opp][0]
@@ -186,7 +227,7 @@ class Match:
         self.start, self.swaps, self.results = start, ((), ()), []
 
     def next(self):
-        """(deck names, swaps, starting player, seed) of the next duel."""
+        """(deck names, swaps, starting player, seed) of the next duel. A third entry of the cell is not read here."""
         if self.results:
             last = self.results[-1]
             loser = 1 - self.start if last is None else 1 - last  # after a draw the other player starts
@@ -197,22 +238,26 @@ class Match:
         return self.decks, self.swaps, self.start, self.seeds[len(self.results)]
 
 
-def test_batch(player, cards, plans, rng, deals):
-    names, matches = list(cards), []
+def test_batch(player, cards, plans, rng, deals, focus=None):
+    """With a focus deck and two bots, player 0 has the focus deck and the cells are FOCUS_CELLS."""
+    names, matches, two = list(cards), [], player.base is not None
     for _ in range(deals):
-        decks, seeds = tuple(rng.sample(names, 2)), [rng.randrange(*SEEDS["test"]) for _ in range(3)]
-        matches += [Match(decks, plans, c, seeds, s) for s in (0, 1) for c in CELLS]
+        decks = (focus, rng.choice([n for n in names if n != focus])) if two else tuple(draw_pair(names, focus, rng))
+        seeds = [rng.randrange(*SEEDS["test"]) for _ in range(3)]
+        matches += [Match(decks, plans, c, seeds, s) for s in (0, 1) for c in (FOCUS_CELLS if two else CELLS)]
     first = [m.start for m in matches]
     for _ in range(3):
         live = [m for m in matches if S.score(m.results) is None]
         jobs = {}
         for m in live:
-            jobs.setdefault(m.next(), []).append(m)  # cells that agree so far play the same duel only once
+            # cells that agree so far play the same duel only once
+            jobs.setdefault((*m.next(), m.cell[2] if two else None), []).append(m)
         games = []
-        for names2, swaps, start, seed in jobs:
+        for names2, swaps, start, seed, _ in jobs:
             d = [replace(cards[n][0], main=tuple(S.apply_swaps(cards[n][0].main, s))) for n, s in zip(names2, swaps)]
             games.append((d[start], d[1 - start], seed))
-        for (_, _, start, _), ms, (w, _, _) in zip(jobs, jobs.values(), player.play(games)):
+        trained = [() if who == BASE else (0 if start == 0 else 1,) for _, _, start, _, who in jobs] if two else None
+        for (_, _, start, _, _), ms, (w, _, _) in zip(jobs, jobs.values(), player.play(games, trained)):
             for m in ms:
                 m.results.append(None if w is None else start if w == 0 else 1 - start)
     return [{"decks": m.decks, "seed": m.seeds[0], "start": s, "cell": m.cell, "results": m.results,
@@ -220,8 +265,8 @@ def test_batch(player, cards, plans, rng, deals):
 
 
 def worker(a):
-    cards = load(a.decks.split(","))
-    player = Player(a.device, a.envs, ckpt=a.ckpt, emb=a.emb)
+    cards, focus = load(lists(a)), deck_file(a.focus).stem if a.focus else None
+    player = Player(a.device, a.envs, ckpt=a.ckpt, emb=a.emb, base=a.base_ckpt if a.phase == "test" else None)
     rng = random.Random(f"{a.phase}-{a.tag}-{os.getpid()}-{time.time_ns()}")
     out = Path(a.work) / f"{a.phase}-{a.tag}.jsonl"
     while True:
@@ -229,8 +274,8 @@ def worker(a):
         # A rare duel keeps one engine step busy for many minutes. The alarm ends the process, also inside C++; `run`
         # starts it again. Whole deals are lost, never single plans.
         signal.alarm(a.limit)
-        r = train_batch(player, cards, plans, rng, a.deals) if a.phase == "train" else test_batch(
-            player, cards, plans[0], rng, max(1, a.deals // 2))
+        r = train_batch(player, cards, plans, rng, a.deals, focus) if a.phase == "train" else test_batch(
+            player, cards, plans[0], rng, max(1, a.deals // 2), focus)
         signal.alarm(0)
         with open(out, "a") as f:
             f.write("".join(json.dumps(x) + "\n" for x in r))
@@ -242,14 +287,14 @@ def make_plans(a, final=False):
     """Fit all training duels -> plans.json (or final.json)."""
     from decklight.web.view import DB
 
-    cards = load(a.decks.split(","))
+    cards, focus = load(lists(a)), deck_file(a.focus).stem if a.focus else None
     data = load_train_rows(a.work, a.cache_dir)
     pairs = S.paired(data)
     if len(pairs) < a.min_pairs:
         return "too few duels for a fit"
     lams = parse_lams(a.lam_grid)
     model = S.fit(pairs, lams=lams)
-    ctxs = [(d, o, f) for d in cards for o in cards if o != d for f in (True, False)]
+    ctxs = [(d, o, f) for d in cards for o in cards if o != d and (not focus or focus in (d, o)) for f in (True, False)]
     draws = {} if final else S.draw_plans(model, ctxs, {n: c[1:] for n, c in cards.items()}, 24, np.random.default_rng())
     entries, names = [], DB.names()
     for c in ctxs:
@@ -312,12 +357,23 @@ def report(a):
         lines.append(f"{name:64} n {len(d):6}  {100 * np.mean(level):5.1f}% -> {100 * (np.mean(level) + d.mean()):5.1f}%  "
                      f"{100 * d.mean():+5.1f} pp [{100 * lo:+.1f}, {100 * hi:+.1f}]")
 
+    if a.base_ckpt:
+        base, new, side, seat = FOCUS_CELLS
+        line("trained bot instead of the base bot, no siding", [(0, new, base)])
+        line("  and side plans", [(0, side, new)])
+        line("  and seat choice", [(0, seat, side)])
+        line("ALL TOGETHER against the base bot without siding", [(0, seat, base)])
+        for n in sorted({b[2][1] for b in bases}):
+            line(f"  all together, against {n}", [(0, seat, base)], lambda d, o, n=n: o == n)
+        text = "\n".join(lines)
+        (Path(a.work) / "report.txt").write_text(text + "\n")
+        return text
     side = [(0, (1, 0), (0, 0)), (1, (0, 1), (0, 0))]
     line("side plans, opponent never sides", side)
     line("side plans + seat choice, opponent never sides", [(0, (2, 0), (0, 0)), (1, (0, 2), (0, 0))])
     line("side plans + seat choice, opponent does the same", [(0, (2, 2), (0, 2)), (1, (2, 2), (2, 0))])
     line("seat choice alone", [(0, (2, 0), (1, 0)), (1, (0, 2), (0, 1))])
-    for n in a.decks.split(","):
+    for n in load(lists(a)):
         line(f"  side plans + seat choice, {n}", [(0, (2, 0), (0, 0)), (1, (0, 2), (0, 0))], lambda d, o, n=n: d == n)
     text = "\n".join(lines)
     (Path(a.work) / "report.txt").write_text(text + "\n")
@@ -363,6 +419,8 @@ def run(a):
             cmd = [sys.executable, __file__, "worker", "--phase", name, "--tag", f"{sid}-{k}", "--work", str(work), "--decks", a.decks,
                    "--device", a.device, "--envs", str(a.envs), "--deals", str(a.deals), "--limit", str(a.limit),
                    "--ckpt", a.ckpt, "--emb", a.emb]
+            cmd += ["--focus", a.focus] if a.focus else []
+            cmd += ["--base-ckpt", a.base_ckpt] if a.base_ckpt else []
             return subprocess.Popen(cmd, env=env, stderr=open(work / "worker-errors.log", "a"))
 
         procs, bad, stuck = [start(k) for k in range(a.procs)], 0, 0
@@ -421,7 +479,9 @@ def main():
     p.add_argument("command", choices=["run", "worker", "fit", "report"])
     p.add_argument("--work", default=str(ROOT / "runs/side-deck"))
     p.add_argument("--keep", default=str(ROOT / "runs/side-deck-keep"))
-    p.add_argument("--decks", default=DECKS, help="names in decks/pool, comma separated")
+    p.add_argument("--decks", default=DECKS, help="names in decks/pool or .ydk paths, comma separated")
+    p.add_argument("--focus", default="", help="one deck (name or .ydk): only its duels against --decks are played")
+    p.add_argument("--base-ckpt", default="", help="with --focus: the bot that --ckpt is tested against")
     p.add_argument("--hours", type=float, default=2.5)
     p.add_argument("--test-hours", type=float, default=1.0)
     p.add_argument("--every", type=float, default=480, help="seconds between refits and saves")
@@ -435,8 +495,8 @@ def main():
     p.add_argument("--tag", default="0")
     p.add_argument("--ckpt", default=str(ROOT / "data/cache/ppoB40/best.pt"),
                    help="policy checkpoint (pass distilled Forge release best.pt after a Forge round)")
-    p.add_argument("--emb", default=str(ROOT / "data/cards/emb/qwen3-0.6b-d512.npz"),
-                   help="card text embeddings npz")
+    p.add_argument("--emb", default=os.environ.get("YGO_EMB") or str(ROOT / "data/cards/emb/qwen3-0.6b-d512.npz"),
+                   help="card text embeddings npz (default: $YGO_EMB, then the stock file)")
     p.add_argument("--lam-grid", default="10000,3000,1000,300,100,30",
                    help="ridge shrinkage grid for CV (widened above 1000)")
     p.add_argument("--seat-mode", choices=["post-side", "unsided"], default="post-side",
@@ -444,6 +504,8 @@ def main():
     p.add_argument("--cache-dir", default="",
                    help="optional previous run dir whose train-*.jsonl rows are reused incrementally")
     a = p.parse_args()
+    if a.base_ckpt and not a.focus:
+        p.error("--base-ckpt needs --focus")
     if a.command == "run":
         run(a)
     elif a.command == "worker":
