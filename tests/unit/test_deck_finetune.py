@@ -600,3 +600,30 @@ def test_ft_select_identical_and_no_arms_fail(tmp_path):
     (tmp_path / "empty").mkdir(exist_ok=True)
     card0 = _card(tmp_path / "empty", {})
     assert _select(card0, tmp_path / "s0.json").returncode != 0  # no non-base arms
+
+
+def test_resume_takes_the_run_dir_or_its_last_pt(tmp_path, monkeypatch):
+    """train_rl reads the dir's last.pt, so a snapshot file is refused, not swapped for last.pt."""
+    mod = _load("finetune_deck")
+    rl = tmp_path / "old/rl"
+    rl.mkdir(parents=True)
+    for name in ("last.pt", "snap-0020.pt", "base.pt"):
+        (rl / name).write_bytes(b"x")
+    deck = next(iter(sorted((SCRIPTS.parent / "decks/gauntlet").glob("*.ydk"))))
+    cmds = []
+
+    def run(cmd, check):
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 7)  # stop after the command is built
+
+    monkeypatch.setattr(mod.subprocess, "run", run)
+    for arg, starts in ((rl, True), (rl / "last.pt", True), (rl / "snap-0020.pt", False), (tmp_path, False)):
+        cmds.clear()
+        monkeypatch.setattr(sys, "argv", ["finetune_deck.py", "--deck", str(deck), "--out", str(tmp_path / "out"),
+                                          "--init", str(rl / "base.pt"), "--value-init", str(rl / "base.pt"),
+                                          "--device", "cpu", "--resume", str(arg)])
+        with pytest.raises(SystemExit):
+            mod.main()
+        assert bool(cmds) == starts, arg
+        if starts:
+            assert cmds[0][cmds[0].index("--resume") + 1] == str(rl)

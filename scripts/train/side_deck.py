@@ -72,7 +72,7 @@ def parse_lams(spec):
 
 
 def load_train_rows(work, cache_dir=""):
-    """Load training rows from work and optional incremental cache_dir (deduplicated)."""
+    """Load training rows from work and an optional earlier run (make_plans counts a repeated row once)."""
     data = []
     if cache_dir:
         data.extend(rows(f"{cache_dir}/train-*.jsonl"))
@@ -257,23 +257,27 @@ def make_plans(a, final=False):
         plan, gain, se = S.best_plan(model, c, *cards[c[0]][1:]) if model.helps else ([], 0.0, 0.0)
         entries.append({"deck": c[0], "opp": c[1], "first": c[2], "best": plan, "gain": gain, "se": se, "draws": draws.get(c, []),
                         "in": dict(Counter(names[i] for i, _ in plan)), "out": dict(Counter(names[o] for _, o in plan))})
-    # Which seat is better? Use post-side duels when available (with unsided fallback when sparse).
-    wins_post = defaultdict(list)
-    wins_base = defaultdict(list)
+    # Which seat is better? Unsided duels by default. post-side reads the sided ones, but their swaps are random
+    # or exploratory plans of training, not the plan the player will use, and up to five of them share a deal: one mean
+    # per deal, or the error would be too small. Keyed by deal, so a row that is in two folders counts once.
+    base, post = defaultdict(dict), defaultdict(lambda: defaultdict(dict))
     for r in data:
-        if r["arm"] == 0 and not r["osided"]:
-            wins_base[r["deck"], r["opp"], r["first"]].append(r["win"])
-            wins_base[r["opp"], r["deck"], not r["first"]].append(1 - r["win"])
-        elif r["arm"] != 0 and r.get("swaps"):
-            wins_post[r["deck"], r["opp"], r["first"]].append(r["win"])
-            wins_post[r["opp"], r["deck"], not r["first"]].append(1 - r["win"])
+        for deck, opp, first, win in ((r["deck"], r["opp"], r["first"], r["win"]),
+                                      (r["opp"], r["deck"], not r["first"], 1 - r["win"])):
+            deal = (r["seed"], r["deck"], r["osided"])
+            if r["arm"] == 0 and not r["osided"]:
+                base[deck, opp, first][deal] = win
+            elif r["arm"] != 0 and r["swaps"]:
+                post[deck, opp, first][deal][r["arm"]] = win
+    wins_base = {c: list(g.values()) for c, g in base.items()}
+    wins_post = {c: [np.mean(list(d.values())) for d in g.values()] for c, g in post.items()}
     second = []
     for d, o in sorted({c[:2] for c in ctxs}):
         if a.seat_mode == "post-side":
-            fp, sp = wins_post[d, o, True], wins_post[d, o, False]
-            f, s = (fp, sp) if min(len(fp), len(sp)) > 30 else (wins_base[d, o, True], wins_base[d, o, False])
+            fp, sp = wins_post.get((d, o, True), []), wins_post.get((d, o, False), [])
+            f, s = (fp, sp) if min(len(fp), len(sp)) > 30 else (wins_base.get((d, o, True), []), wins_base.get((d, o, False), []))
         else:
-            f, s = wins_base[d, o, True], wins_base[d, o, False]
+            f, s = wins_base.get((d, o, True), []), wins_base.get((d, o, False), [])
         if min(len(f), len(s)) > 30 and np.mean(s) - np.mean(f) > np.sqrt(np.var(f) / len(f) + np.var(s) / len(s)):
             second.append((d, o))
     write(Path(a.work) / ("final.json" if final else "plans.json"),
@@ -439,8 +443,8 @@ def main():
                    help="card text embeddings npz")
     p.add_argument("--lam-grid", default="10000,3000,1000,300,100,30",
                    help="ridge shrinkage grid for CV (widened above 1000)")
-    p.add_argument("--seat-mode", choices=["post-side", "unsided"], default="post-side",
-                   help="use post-side duels for going-second choice (falls back to unsided if sparse)")
+    p.add_argument("--seat-mode", choices=["post-side", "unsided"], default="unsided",
+                   help="duels that decide who goes second: unsided (measured), or post-side (falls back if sparse)")
     p.add_argument("--cache-dir", default="",
                    help="optional previous run dir whose train-*.jsonl rows are reused incrementally")
     a = p.parse_args()
