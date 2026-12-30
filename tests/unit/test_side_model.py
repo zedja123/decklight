@@ -169,7 +169,7 @@ def test_match_test_shares_duels_and_reports(sm, tmp_path):
     try:
         player = FakePlayer()
         sider = SimpleNamespace(side=lambda strategy, *rest: ((1, 30),) if strategy == M.STACKED else ())
-        rows = sm.test_batch(player, env, sider, sm.random.Random(0), 2, SimpleNamespace(test_decks="focus"))
+        rows = sm.test_batch(player, env, sider, sm.random.Random(0), 2, SimpleNamespace(test_decks="focus", all_seen=False))
     finally:
         sm.sided = old
     assert len(rows) == 2 * 2 * 4
@@ -177,7 +177,7 @@ def test_match_test_shares_duels_and_reports(sm, tmp_path):
     (tmp_path / "test-0.jsonl").write_text("".join(sm.json.dumps(r) + "\n" for r in rows))
     sm.fit.env = env
     try:
-        text = sm.report(SimpleNamespace(work=str(tmp_path), test_decks="focus"))
+        text = sm.report(SimpleNamespace(work=str(tmp_path), test_decks="focus", all_seen=False))
     finally:
         del sm.fit.env
     assert "side model, instead of no siding" in text and "guessed deck" in text
@@ -198,7 +198,8 @@ def test_staple_side_decks_stay_within_the_lists_limits(sm):
 
 
 def test_a_match_can_use_another_side_deck_and_the_earlier_model(sm):
-    env = SimpleNamespace(cards={"me": (Counter([30]), Counter([1])), "opp": (Counter([31]), Counter([2]))})
+    env = SimpleNamespace(cards={"me": (Counter([30]), Counter([1])), "opp": (Counter([31]), Counter([2]))},
+                          decks={})
     asked = []
 
     def model(name):
@@ -216,12 +217,12 @@ def test_the_test_can_side_for_many_decks(sm, tmp_path):
                           guess=M.Guess(LISTS, space()), sided=["known"], held_sided=["x", "x2", "y"],
                           decks={n: SimpleNamespace(main=(30, 31), extra=(), side=(1,)) for n in names},
                           cards={n: (Counter([30, 31]), Counter([1])) for n in names})
-    a = SimpleNamespace(work=str(tmp_path), test_decks="all")
+    a = SimpleNamespace(work=str(tmp_path), test_decks="all", all_seen=True)
     sm.sided, old = (lambda env, name, swaps: (name, swaps)), sm.sided
     try:
         sider = SimpleNamespace(side=lambda strategy, *rest: ())
         rows = sm.test_batch(FakePlayer(), env, sider, sm.random.Random(0), 40, a)
-        assert {r["decks"][0] for r in rows} == {"known", "x", "x2", "y"}
+        assert {r["decks"][0] for r in rows} == {"known", "x", "x2", "y"} and sm.ALL_SEEN in {r["cell"] for r in rows}
         assert all(env.label[r["decks"][0]] != env.label[r["decks"][1]] for r in rows)  # not the same deck type
         (tmp_path / "test-1.jsonl").write_text("".join(sm.json.dumps(r) + "\n" for r in rows))
         sm.fit.env = env
@@ -229,3 +230,13 @@ def test_the_test_can_side_for_many_decks(sm, tmp_path):
     finally:
         sm.sided = old
         del sm.fit.env
+
+
+def test_the_whole_deck_of_the_opponent_can_be_given_to_the_model(sm):
+    env = SimpleNamespace(cards={n: (Counter([30]), Counter([1])) for n in ("me", "opp")},
+                          decks={n: SimpleNamespace(main=(30, 30, 31), extra=(40,)) for n in ("me", "opp")})
+    asked = []
+    m = sm.Match(("me", "opp"), 0)
+    m.seen = ([{5: 1}], [{6: 1}])
+    m.side(env, SimpleNamespace(side=lambda strategy, deck, main, side, first, seen: asked.append((strategy, seen)) or ()), (sm.ALL_SEEN, M.STACKED))
+    assert asked == [(M.STACKED, [{30: 2, 31: 1, 40: 1}]), (M.STACKED, [{6: 1}])]

@@ -50,6 +50,7 @@ SOURCES = "data/cache/wsp_prior/public,decks/pool,decks/meta-2026-11,decks/x4b"
 ARMS = 6
 CELLS = [M.NEVER, M.GENERAL, M.FIRST, M.STACKED]
 EARLIER = "earlier"  # the model of --extend, with all cards seen
+ALL_SEEN = "all seen"  # --all-seen: the model as if every Main and Extra Deck card of the opponent had been seen
 STAPLE_LISTS = 5  # a staple is in this many side decks of the training lists
 REAL_CARDS = 5  # side deck cards that stay when the others are drawn
 SEEDS = {"train": (6_000_000_000, 8_000_000_000), "test": (8_000_000_000, 10_000_000_000)}  # apart from side_deck's
@@ -292,7 +293,9 @@ class Match:
 
     def side(self, env, sider, strategies, earlier=None):
         who = [earlier if s == EARLIER else sider for s in strategies]
-        self.swaps = tuple(who[p].side(M.STACKED if s == EARLIER else s, self.decks[p], *self.cards(env, p), p == self.start, self.seen[p])
+        seen = [[Counter((*env.decks[self.decks[1 - p]].main, *env.decks[self.decks[1 - p]].extra))] if s == ALL_SEEN else self.seen[p]
+                for p, s in enumerate(strategies)]
+        self.swaps = tuple(who[p].side(M.STACKED if s in (EARLIER, ALL_SEEN) else s, self.decks[p], *self.cards(env, p), p == self.start, seen[p])
                            if who[p] else () for p, s in enumerate(strategies))
 
 
@@ -350,7 +353,8 @@ def test_batch(player, env, sider, rng, deals, a, earlier=None):
         else:
             me = rng.choice(env.held_sided if env.held_sided and rng.random() < 0.5 else env.sided)
         opp, seeds = rng.choice([n for n in held if env.label[n] != env.label[me]]), [rng.randrange(*SEEDS["test"]) for _ in range(3)]
-        ms += [(Match((me, opp), start), cell, seeds, start) for start in (0, 1) for cell in [*CELLS, *([EARLIER] if earlier else [])]]
+        ms += [(Match((me, opp), start), cell, seeds, start) for start in (0, 1)
+               for cell in [*CELLS, *([EARLIER] if earlier else []), *([ALL_SEEN] if a.all_seen else [])]]
     for duel in range(3):
         jobs = {}
         for m, cell, seeds, _ in ms:
@@ -491,6 +495,8 @@ def report(a):
     line("duel 3: cards of duels 1 and 2, instead of duel 1 only", M.STACKED, M.FIRST, won,
          lambda n, o: len(n["results"]) == 3 and len(o["results"]) == 3)
     line("side model, instead of the model of --extend", M.STACKED, EARLIER)
+    line("the opponent's whole deck known, instead of the cards seen", ALL_SEEN, M.STACKED)
+    line("the opponent's whole deck known, instead of the same swaps", ALL_SEEN, M.GENERAL)
     lines += guess_quality(a, env, tests)
     final = Path(a.work) / "final.npz"
     if env.focus and final.exists():
@@ -510,6 +516,8 @@ def main():
     p.add_argument("--focus-share", type=float, default=0.5, help="share of the training deals it plays")
     p.add_argument("--test-decks", choices=["focus", "all"], default="focus",
                    help="all: the test sides for random decks, half of them never trained on, not for --focus")
+    p.add_argument("--all-seen", action="store_true",
+                   help="also test the model with the opponent's whole deck known: the most that better guessing can give")
     p.add_argument("--held-percent", type=int, default=10, help="share of the deck types that is only used for the test")
     p.add_argument("--third", type=float, default=0.4, help="share of the training deals that stand before duel 3")
     p.add_argument("--staples", type=float, default=0.0, help="share of the training deals with a side deck drawn from staples")
@@ -553,7 +561,7 @@ def main():
         prepare_lists(a)
         prepare_guesser(a)
         SD.run(a, __file__, fit, report, ["--focus-share", str(a.focus_share), "--third", str(a.third), "--named", str(a.named),
-                                            "--staples", str(a.staples), "--test-decks", a.test_decks])
+                                            "--staples", str(a.staples), "--test-decks", a.test_decks, *(["--all-seen"] if a.all_seen else [])])
 
 
 if __name__ == "__main__":

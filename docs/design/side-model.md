@@ -33,6 +33,8 @@ A swap is only made if its gain is larger than its error.
   A gain can then come from the staples or just from more duels.
 - `--test-decks all` is for one model that sides many decks. The test then sides for random decks, half of them from
   held-out types, and the report shows both halves. Use it with a small `--focus-share`.
+- `--all-seen` adds a test in which the model gets every card of the opponent's deck. If that gains nothing, better guessing
+  can't help and the card values are the limit.
 - The test plays whole matches against held-out decks, on the same deals: no siding, the same swaps against everyone, the
   model with the cards of duel 1, the model with all cards. The opponent always sides with the model. The intervals are over
   opponents.
