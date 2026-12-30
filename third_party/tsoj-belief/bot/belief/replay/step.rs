@@ -171,6 +171,37 @@ pub fn same_observed(std_core: bool, viewer: u32, item: &ObsItem, got: &Msg) -> 
     }
 }
 
+/// A reveal that a room server sends to the opponent alone: the cards are in a Deck (by the first card, as
+/// EDOPro and Multirole do it).
+fn private_deck_reveal(m: &Msg, viewer: u32) -> bool {
+    matches!(m, Msg::ConfirmCards { player, cards } if *player as u32 != viewer && cards.first().is_some_and(|c| c.loc as u32 & LOCATION_DECK != 0))
+}
+
+/// A card the stream attached to the monster at `host` (player, location, sequence), and its index there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Attached {
+    host: (u32, u32, u32),
+    index: usize,
+    code: u32,
+}
+
+/// Follows a move of the stream: an attached material is noted, and the notes follow their monster to its
+/// zone. A material that leaves shifts the others, so the notes of that monster are dropped.
+fn note_attached(attached: &mut Vec<Attached>, m: &Msg) {
+    let Msg::Move { code, from, to, .. } = m else { return };
+    let host = |l: &ygo_arbiter::messages::Loc| (l.con as u32, l.loc as u32 & !LOCATION_OVERLAY, l.seq as u32);
+    if from.loc as u32 & LOCATION_OVERLAY != 0 {
+        attached.retain(|a| a.host != host(from));
+    }
+    if to.loc as u32 & LOCATION_OVERLAY != 0 {
+        attached.push(Attached { host: host(to), index: to.pos as usize, code: *code as u32 });
+    } else if from.loc as u32 & LOCATION_OVERLAY == 0 {
+        for a in attached.iter_mut().filter(|a| a.host == host(from)) {
+            a.host = host(to);
+        }
+    }
+}
+
 /// Where every card is: id -> (player, location, index, code) (read_guided._where).
 pub fn where_cards(duel: &RDuel) -> Where {
     duel.all_cards().into_iter().filter(|e| e[3] == 0 && e[5] != 0).map(|e| (e[5], (e[0], e[1], e[2], e[4]))).collect()
@@ -276,23 +307,35 @@ impl BeliefReplay {
     /// another order. Only the order is tolerated: the replay's message must equal one item of the
     /// run (code, from, to, reason; the overlay index aside, `same_observed`), and the run is the consecutive MOVEs into that overlay
     /// (live room, 2026-11-23: every belief world of a game failed at its first Xyz summon).
+    /// A material's own CARD_HINT (an effect on it ends) comes just before its MOVE and changes places with it.
     fn match_unordered_attach(&mut self, o: &Msg) -> bool {
-        let Msg::Move { to, reason, .. } = o else { return false };
-        if to.loc & 0x80 == 0 {
-            return false; // (LOCATION_OVERLAY)
+        // (the monster that this message's run attaches to)
+        let into = |m: &Msg| match m {
+            Msg::Move { to, reason, .. } if to.loc & 0x80 != 0 => Some((to.con, to.loc, to.seq, *reason)), // (LOCATION_OVERLAY)
+            _ => None,
+        };
+        if into(o).is_none() && !matches!(o, Msg::CardHint { .. }) {
+            return false;
         }
-        let mut j = self.pos;
-        while j < self.items.len().min(self.pos + 16) {
+        let end = self.items.len().min(self.pos + 16);
+        let run = (self.pos..end).find_map(|j| match &self.items[j] {
+            ObsItem::Msg(m @ Msg::Move { .. }) => Some(into(m)),
+            ObsItem::Msg(Msg::CardHint { .. }) => None,
+            _ => Some(None),
+        });
+        let Some(Some(run)) = run else { return false };
+        if into(o).is_some_and(|x| x != run) {
+            return false;
+        }
+        for j in self.pos..end {
             let ObsItem::Msg(m) = &self.items[j] else { break };
-            let Msg::Move { to: t2, reason: r2, .. } = m else { break };
-            if r2 != reason || t2.con != to.con || t2.loc != to.loc || t2.seq != to.seq {
+            if !matches!(m, Msg::CardHint { .. }) && into(m) != Some(run) {
                 break;
             }
             if same_observed(true, self.viewer, &self.items[j], o) {
-                self.items.swap(self.pos, j);
+                self.items[self.pos..=j].rotate_right(1); // (the others keep their order)
                 return true;
             }
-            j += 1;
         }
         false
     }
@@ -598,6 +641,9 @@ impl BeliefReplay {
             // (a group operation's run of moves inside a hidden pile: its arrangement after the run,
             // taken from the stream -- the two cores send those moves in different orders)
             let mut runs: Vec<PileRun> = if self.std_core && self.depth == 0 { self.pending_runs(duel) } else { Vec::new() };
+            // (Xyz materials attached in this step, at the index the stream gives them: the two cores attach
+            // one operation's materials in different orders, and a later detach prompt lists them by index)
+            let mut attached: Vec<Attached> = Vec::new();
             let status = duel.process();
             if self.on_process_active() {
                 self.on_process(duel);
@@ -761,6 +807,9 @@ impl BeliefReplay {
                     }
                 }
                 let matches_item = same_observed(self.std_core, self.viewer, &self.items[self.pos], &o);
+                if !matches_item && self.std_core && private_deck_reveal(m, self.viewer) {
+                    continue; // (the opponent looks at cards of a Deck: the server tells the viewer nothing)
+                }
                 if !matches_item && !self.match_unordered_hint(&o) && !self.match_unordered_move(&o) {
                     if self.lenient && self.depth == 0 {
                         if !self.realign(&o) {
@@ -779,6 +828,11 @@ impl BeliefReplay {
                     && let Some(k) = (0..r.moves.len()).find(|&k| !r.done[k] && r.moves[k] == (from, to))
                 {
                     r.done[k] = true;
+                }
+                if self.std_core
+                    && let ObsItem::Msg(m) = &self.items[self.pos]
+                {
+                    note_attached(&mut attached, m);
                 }
                 self.advance()?;
                 if let Msg::Win { .. } = o {
@@ -802,6 +856,11 @@ impl BeliefReplay {
                 {
                     duel.set_location_order(r.con, r.loc, &r.codes);
                 }
+            }
+            while let Some(&Attached { host, .. }) = attached.first() {
+                let run: Vec<(usize, u32)> = attached.iter().filter(|a| a.host == host).map(|a| (a.index, a.code)).collect();
+                attached.retain(|a| a.host != host);
+                duel.set_overlay_order(host.0, host.1, host.2, &run);
             }
             check_forced(self, &msgs)?;
             if status == STATUS_END {
@@ -1113,4 +1172,29 @@ pub fn public_missing(exp: &Value, got: &Value) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+    use ygo_arbiter::messages::Loc;
+
+    fn mv(code: u32, from: (u32, u32, u32, u32), to: (u32, u32, u32, u32)) -> Msg {
+        let loc = |l: (u32, u32, u32, u32)| Loc { con: l.0 as _, loc: l.1 as _, seq: l.2 as _, pos: l.3 as _ };
+        Msg::Move { code: code as _, from: loc(from), to: loc(to), reason: 0 }
+    }
+
+    #[test]
+    fn notes_follow_the_monster_and_end_with_a_detach() {
+        let (m, x) = (LOCATION_MZONE, LOCATION_EXTRA);
+        let mut a = Vec::new();
+        note_attached(&mut a, &mv(5, (0, m, 4, 1), (0, x | LOCATION_OVERLAY, 2, 0)));
+        note_attached(&mut a, &mv(3, (0, m, 3, 1), (0, x | LOCATION_OVERLAY, 2, 1)));
+        note_attached(&mut a, &mv(9, (0, x, 2, 8), (0, m, 1, 1)));
+        assert_eq!(a, [Attached { host: (0, m, 1), index: 0, code: 5 }, Attached { host: (0, m, 1), index: 1, code: 3 }]);
+        note_attached(&mut a, &mv(7, (0, m, 2, 1), (0, LOCATION_GRAVE, 0, 5))); // another card
+        assert_eq!(a.len(), 2);
+        note_attached(&mut a, &mv(5, (0, m | LOCATION_OVERLAY, 1, 0), (0, LOCATION_GRAVE, 1, 5)));
+        assert!(a.is_empty());
+    }
 }

@@ -210,6 +210,35 @@ impl RDuel {
         let ids = ids.to_vec();
         self.d.outside_change(move |d| d.ext_set_location_order_by_id(player as u8, location, &ids))
     }
+    /// Puts materials of the monster in a zone (or in the Extra Deck, before its summon) at the indices the stream
+    /// gave them: (index, code). The cards at these indices only trade places; false, and no change, if their codes
+    /// are others.
+    pub fn set_overlay_order(&mut self, player: u32, location: u32, sequence: u32, run: &[(usize, u32)]) -> bool {
+        let run = run.to_vec();
+        self.d.outside_change(move |d| {
+            let Some(p) = d.player.get(player as usize) else { return false };
+            let host = match location {
+                LOCATION_MZONE => p.list_mzone.get(sequence as usize).copied().flatten(),
+                LOCATION_EXTRA => p.list_extra.get(sequence as usize).copied(),
+                _ => None,
+            };
+            let Some(host) = host else { return false };
+            let mut mats = d.card(host).xyz_materials.clone();
+            if run.iter().any(|&(k, _)| k >= mats.len()) {
+                return false;
+            }
+            let mut free: Vec<_> = run.iter().map(|&(k, _)| mats[k]).collect();
+            for &(k, code) in &run {
+                let Some(j) = free.iter().position(|&c| d.card(c).data.code == code) else { return false };
+                mats[k] = free.remove(j);
+            }
+            for (i, &c) in mats.iter().enumerate() {
+                d.card_mut(c).current.sequence = i as u32;
+            }
+            d.card_mut(host).xyz_materials = mats;
+            true
+        })
+    }
     pub fn push_forced_coins(&mut self, results: &[u32]) {
         let r: Vec<i32> = results.iter().map(|&x| x as i32).collect();
         self.d.outside_change(move |d| d.ext_push_forced_ints(FORCED_COIN, &r));

@@ -41,6 +41,9 @@ _LISTS = (C.LOCATION_HAND, C.LOCATION_GRAVE, C.LOCATION_REMOVED, C.LOCATION_EXTR
 # A SEARCH/show guarantee no client-side tracker can keep: the opponent's hand order after
 # a shuffle (their SHUFFLE_HAND codes are zeroed) and identities the stream never carried.
 
+# Where a monster can hold Xyz Materials: on the field, or in the extra deck while it is being summoned.
+_HOLDS_MATERIALS = (C.LOCATION_MZONE, C.LOCATION_EXTRA)
+
 
 def _loc_info(raw: bytes, off: int) -> tuple[int, int, int, int]:
     con, loc = raw[off], raw[off + 1]
@@ -420,6 +423,9 @@ class StreamState:
         key = (player, loc)
         before = list(self.slots[key]) if key in self.slots else list(self.lists.get(key, []))
         carry_owner = not Q.location_has_owner(raw[3:])
+        # They also query without QUERY_OVERLAY_CARD: the materials stay the ones the attach and detach moves
+        # gave to the monster at that place.
+        carry_overlay = loc in _HOLDS_MATERIALS and not Q.location_has(raw[3:], C.QUERY_OVERLAY_CARD)
         k = 0  # (a list's rows are its non-empty records, in order)
         for i, c in enumerate(cards):
             if c is None:
@@ -433,6 +439,8 @@ class StreamState:
             b = before[j] if j < len(before) else None
             if carry_owner and b is not None and c.code and b.code == c.code:
                 c.owner = b.owner
+            if carry_overlay and b is not None and (loc == C.LOCATION_MZONE or b.code == c.code):
+                c.overlay = b.overlay
             k += 1
         if (player, loc) in self.slots:
             self.slots[(player, loc)] = cards
@@ -495,12 +503,19 @@ class StreamState:
         Q.parse_card(raw[4:], 0, card)
         self._fill_db_scales(card, loc)
         key = (player, loc)
-        if not Q.record_has_owner(raw[4:], 0):
+        cur = self.slots.get(key) if key in self.slots else self.lists.get(key)
+        prev = cur[seq] if cur is not None and seq < len(cur) else None
+        if prev is not None:
             # (no QUERY_OWNER, as `_update_data`: the same card at that place keeps the owner this seat knows)
-            cur = self.slots.get(key) if key in self.slots else self.lists.get(key)
-            prev = cur[seq] if cur is not None and seq < len(cur) else None
-            if prev is not None and card.code and prev.code == card.code:
+            if card.code and prev.code == card.code and not Q.record_has_owner(raw[4:], 0):
                 card.owner = prev.owner
+            # (no QUERY_OVERLAY_CARD, as `_update_data`)
+            if (
+                loc in _HOLDS_MATERIALS
+                and (loc == C.LOCATION_MZONE or prev.code == card.code)
+                and not Q.record_has(raw[4:], 0, C.QUERY_OVERLAY_CARD)
+            ):
+                card.overlay = prev.overlay
         if key in self.slots:
             slots = self.slots[key]
             while len(slots) <= seq:
@@ -643,6 +658,8 @@ class StreamState:
             # hand, extra, grave and banished cards are always their owner's, so the owner is `from_con` (a
             # card put on the other side's field keeps it; Rust `StreamState` is the same).
             card = CardState(from_con, from_loc, from_seq, owner=from_con)
+        if to_loc != C.LOCATION_MZONE and card is not None:
+            card.overlay = ()  # its materials do not follow a monster that leaves the field
         if to_loc == C.LOCATION_DECK and to_con == self.seat:
             self._deck_insert(to_seq, code, card.status if card is not None else 0)
             self._deck_note(code or (card.code if card is not None else 0), 1)

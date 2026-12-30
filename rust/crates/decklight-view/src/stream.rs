@@ -109,6 +109,11 @@ fn deck_card_state(code: u32, cards: &BTreeMap<u32, CardData>, controller: u32, 
     out
 }
 
+/// Where a monster can hold Xyz Materials: on the field, or in the extra deck while it is being summoned.
+fn holds_materials(loc: u32) -> bool {
+    loc == C::LOCATION_MZONE || loc == C::LOCATION_EXTRA
+}
+
 /// `obs.loc_id`.
 pub fn loc_id(location: u32) -> i32 {
     if location & C::LOCATION_OVERLAY != 0 {
@@ -993,12 +998,15 @@ impl<'a> StreamState<'a> {
         // (Python `_update_data`): the link comes from the card DB, and the owner stays the one this seat
         // already knows for the same card at that place (a card whose control changed keeps its owner);
         // a card new to the place is its controller's (`parse_location`).
-        let before: Vec<Option<(u32, u8)>> = match (self.slots.get(&(player, loc)), self.lists.get(&(player, loc))) {
-            (Some(slot), _) => slot.iter().map(|c| c.as_ref().map(|c| (c.code, c.owner))).collect(),
-            (None, Some(list)) => list.iter().map(|c| Some((c.code, c.owner))).collect(),
+        // They also query without QUERY_OVERLAY_CARD: the materials stay the ones the attach and detach moves
+        // gave to the monster at that place.
+        let before: Vec<Option<(u32, u8, Vec<u32>)>> = match (self.slots.get(&(player, loc)), self.lists.get(&(player, loc))) {
+            (Some(slot), _) => slot.iter().map(|c| c.as_ref().map(|c| (c.code, c.owner, c.overlay.clone()))).collect(),
+            (None, Some(list)) => list.iter().map(|c| Some((c.code, c.owner, c.overlay.clone()))).collect(),
             _ => Vec::new(),
         };
         let carry_owner = !Q::location_has_owner(&raw[3.min(raw.len())..]);
+        let carry_overlay = holds_materials(loc) && !Q::location_has(&raw[3.min(raw.len())..], C::QUERY_OVERLAY_CARD);
         let mut k = 0usize; // (a list's rows are its non-empty records, in order)
         for (i, c) in cards.iter_mut().enumerate() {
             let Some(c) = c.as_mut() else { continue };
@@ -1009,12 +1017,13 @@ impl<'a> StreamState<'a> {
             }
             fill_db_scales(self.cards_db, c, loc);
             let j = if self.slots.contains_key(&(player, loc)) { i } else { k };
-            if let Some(Some((code, owner))) = before.get(j)
-                && *code == c.code
-                && c.code != 0
-                && carry_owner
-            {
-                c.owner = *owner;
+            if let Some(Some((code, owner, overlay))) = before.get(j) {
+                if *code == c.code && c.code != 0 && carry_owner {
+                    c.owner = *owner;
+                }
+                if carry_overlay && (loc == C::LOCATION_MZONE || *code == c.code) {
+                    c.overlay = overlay.clone();
+                }
             }
             k += 1;
         }
@@ -1076,18 +1085,23 @@ impl<'a> StreamState<'a> {
         };
         Q::parse_card(&raw[4.min(raw.len())..], 0, &mut card)?;
         fill_db_scales(self.cards_db, &mut card, loc);
-        if !Q::record_has_owner(&raw[4.min(raw.len())..], 0) {
+        let record = &raw[4.min(raw.len())..];
+        let prev = match (self.slots.get(&(player, loc)), self.lists.get(&(player, loc))) {
+            (Some(slot), _) => slot.get(seq as usize).and_then(|c| c.as_ref()),
+            (None, Some(list)) => list.get(seq as usize),
+            _ => None,
+        };
+        if let Some(p) = prev {
             // (no QUERY_OWNER, as `update_data`: the same card at that place keeps the owner this seat knows)
-            let prev = match (self.slots.get(&(player, loc)), self.lists.get(&(player, loc))) {
-                (Some(slot), _) => slot.get(seq as usize).and_then(|c| c.as_ref()),
-                (None, Some(list)) => list.get(seq as usize),
-                _ => None,
-            };
-            if let Some(p) = prev
-                && p.code == card.code
-                && card.code != 0
-            {
+            if p.code == card.code && card.code != 0 && !Q::record_has_owner(record, 0) {
                 card.owner = p.owner;
+            }
+            // (no QUERY_OVERLAY_CARD, as `update_data`)
+            if holds_materials(loc)
+                && (loc == C::LOCATION_MZONE || p.code == card.code)
+                && !Q::record_has(record, 0, C::QUERY_OVERLAY_CARD)
+            {
+                card.overlay = p.overlay.clone();
             }
         }
         if let Some(slot) = self.slots.get_mut(&(player, loc)) {
@@ -1246,6 +1260,11 @@ impl<'a> StreamState<'a> {
             // hand, extra, grave and banished cards are always their owner's, so the owner is `fc` (a card
             // put on the other side's field keeps it; Python `_move`).
             card = Some(CardState { controller: fc, location: fl, sequence: fs, owner: fc as u8, ..Default::default() });
+        }
+        if tl != C::LOCATION_MZONE
+            && let Some(c) = card.as_mut()
+        {
+            c.overlay.clear(); // (its materials do not follow a monster that leaves the field)
         }
         if tl == C::LOCATION_DECK && tc == self.seat {
             let status = card.as_ref().map(|c| c.status).unwrap_or(0);
@@ -2093,6 +2112,63 @@ mod tests {
         assert_eq!(opp_hand.len(), 1);
         assert_eq!(opp_hand[0].as_ref().unwrap().owner, 1);
         assert_eq!(st.query_location(0, C::LOCATION_DECK).len(), 2);
+    }
+
+    #[test]
+    fn a_refresh_without_the_material_field_keeps_the_known_materials() {
+        // Project Ignis rooms query without QUERY_OVERLAY_CARD (Python
+        // `test_refresh_without_materials_keeps_the_known_ones`).
+        let mut st = state();
+        let field = |flag: u32, v: u32| {
+            let mut f = 8u16.to_le_bytes().to_vec();
+            f.extend(flag.to_le_bytes());
+            f.extend(v.to_le_bytes());
+            f
+        };
+        let mut record = field(C::QUERY_CODE, 500);
+        record.extend(field(C::QUERY_POSITION, C::POS_FACEUP_ATTACK));
+        record.extend(4u16.to_le_bytes());
+        record.extend(C::QUERY_END.to_le_bytes());
+        let refresh = |loc: u32, seq: u8, st: &mut StreamState| {
+            let mut data = vec![C::MSG_UPDATE_DATA as u8, 0, loc as u8];
+            data.extend((2 * seq as u32 + record.len() as u32).to_le_bytes());
+            data.extend(vec![0u8; 2 * seq as usize]);
+            data.extend(&record);
+            st.feed(&data).unwrap();
+            let mut card = vec![C::MSG_UPDATE_CARD as u8, 0, loc as u8, seq];
+            card.extend(&record);
+            st.feed(&card).unwrap();
+        };
+        let mv = |code: u32, from: (u32, u32, u32), to: (u32, u32, u32), st: &mut StreamState| {
+            let mut raw = vec![C::MSG_MOVE as u8];
+            raw.extend(code.to_le_bytes());
+            for (loc, seq, pos) in [from, to] {
+                raw.extend([0u8, loc as u8]);
+                raw.extend(seq.to_le_bytes());
+                raw.extend(pos.to_le_bytes());
+            }
+            raw.extend(0u32.to_le_bytes());
+            st.feed(&raw).unwrap();
+        };
+        let materials = |st: &StreamState| st.query_location(0, C::LOCATION_MZONE)[2].as_ref().unwrap().overlay.clone();
+        let (extra, field_, grave, over) =
+            (C::LOCATION_EXTRA, C::LOCATION_MZONE, C::LOCATION_GRAVE, C::LOCATION_OVERLAY);
+        let up = C::POS_FACEUP_ATTACK;
+        refresh(extra, 0, &mut st);
+        for (i, code) in [600u32, 700].into_iter().enumerate() {
+            mv(code, (grave, 0, up), (extra | over, 0, i as u32), &mut st);
+        }
+        mv(500, (extra, 0, 0), (field_, 2, up), &mut st);
+        refresh(field_, 2, &mut st);
+        assert_eq!(materials(&st), vec![600, 700]);
+        mv(600, (field_ | over, 2, 0), (grave, 0, up), &mut st);
+        refresh(field_, 2, &mut st);
+        assert_eq!(materials(&st), vec![700]);
+        // A monster that left the field and comes back has none.
+        mv(500, (field_, 2, up), (grave, 1, up), &mut st);
+        mv(500, (grave, 1, up), (field_, 2, up), &mut st);
+        refresh(field_, 2, &mut st);
+        assert!(materials(&st).is_empty());
     }
 
     #[test]
