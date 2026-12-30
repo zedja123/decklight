@@ -181,3 +181,30 @@ def test_match_test_shares_duels_and_reports(sm, tmp_path):
     finally:
         del sm.fit.env
     assert "side model, instead of no siding" in text and "guessed deck" in text
+
+
+def test_staple_side_decks_stay_within_the_lists_limits(sm):
+    # card 1 is in every side deck with 2 copies, card 2 is never played more than once, card 3 is in too few
+    lists = [(Counter({30: 3, 1: 1}), Counter({1: 2, 2: 1, 10 + i: 3, 20 + i: 3})) for i in range(6)]
+    lists[0][1][3] = 3
+    canon = {4: 1}.get
+    staples = sm.find_staples(lists, lambda c: canon(c, c))
+    assert set(staples) == {1, 2} and staples[1][2] == 3 and staples[2][2] == 1
+    rng = sm.random.Random(0)
+    for _ in range(50):
+        main, side = Counter({30: 3, 4: 2}), Counter({40: 3, 41: 3})  # 4 is another print of 1
+        out = sm.staple_side(main, side, staples, lambda c: canon(c, c), rng)
+        assert out[1] <= 1 and out[2] <= 1 and out[40] + out[41] == sm.REAL_CARDS and sum(out.values()) <= 15
+
+
+def test_a_match_can_use_another_side_deck_and_the_earlier_model(sm):
+    env = SimpleNamespace(cards={"me": (Counter([30]), Counter([1])), "opp": (Counter([31]), Counter([2]))})
+    asked = []
+
+    def model(name):
+        return SimpleNamespace(side=lambda strategy, deck, main, side, first, seen: asked.append((name, strategy, deck, dict(side))) or ())
+
+    m = sm.Match(("me", "opp"), 0)
+    m.mine = Counter([9])
+    m.side(env, model("new"), (sm.EARLIER, M.STACKED), model("old"))
+    assert asked == [("old", M.STACKED, "me", {9: 1}), ("new", M.STACKED, "opp", {2: 1})]

@@ -10,6 +10,9 @@
            cards of duel 1, and the model with all cards seen. The opponent always sides with the model.
 
 --focus: this deck plays --focus-share of the training deals and all test matches. Custom cards: YGO_EXTRA_CARDS, YGO_EMB.
+--staples 0.4: in this share of the training deals the deck that sides has most of its side deck drawn from the cards that
+many side decks hold. Each card is then tried in many decks, and --focus tries cards it does not run (listed in the report).
+--extend DIR: start with the lists and training duels of an earlier --keep folder; the test also plays against its model.
 Everything is copied to --keep; the same command goes on where it stopped. Result: <keep>/final.npz and report.txt.
 Method: docs/design/side-model.md.
 """
@@ -22,6 +25,7 @@ import json
 import os
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -44,6 +48,9 @@ from decklight.eval import siding as S
 SOURCES = "data/cache/wsp_prior/public,decks/pool,decks/meta-2026-11,decks/x4b"
 ARMS = 6
 CELLS = [M.NEVER, M.GENERAL, M.FIRST, M.STACKED]
+EARLIER = "earlier"  # the model of --extend, with all cards seen
+STAPLE_LISTS = 5  # a staple is in this many side decks of the training lists
+REAL_CARDS = 5  # side deck cards that stay when the others are drawn
 SEEDS = {"train": (6_000_000_000, 8_000_000_000), "test": (8_000_000_000, 10_000_000_000)}  # apart from side_deck's
 
 
@@ -183,9 +190,47 @@ class Env:
         # the opponent's own list is among the known ones, and the model would learn to trust every guess.
         self.same = {n: frozenset(i for i, k in enumerate(self.train) if self.label[k] == self.label[n]) for n in self.train}
         self.guess = M.Guess(known, self.space, self.guesser)
+        self.staples = find_staples([self.cards[n] for n in self.train], self.canon)
         # weights of their own for the cards that many decks swap, and for those of the focus deck
         often = Counter(c for n in self.sided for c in set(self.cards[n][0]) | set(self.cards[n][1]))
         self.named = {c for c, _ in often.most_common(a.named)} | set(own)
+        if a.staples:
+            self.named |= set(self.staples)
+
+
+def find_staples(cards, canon):
+    """cards: (main, side) of the training lists. -> card -> (lists that side it, copies in those side decks, its limit).
+
+    The limit is the most copies one list plays, so cards that the lists' ban list limits stay limited."""
+    copies, limit = {}, Counter()
+    for main, side in cards:
+        for c, k in side.items():
+            copies.setdefault(c, []).append(k)
+        for c, k in (main + side).items():
+            limit[c] = max(limit[c], k)
+    out, prints = {}, set()
+    for c, ks in sorted(copies.items(), key=lambda x: (-len(x[1]), x[0])):
+        if len(ks) >= STAPLE_LISTS and canon(c) is not None and canon(c) not in prints:  # one print of each card
+            prints.add(canon(c))
+            out[c] = (len(ks), ks, min(limit[c], 3))
+    return out
+
+
+def staple_side(main, side, staples, canon, rng, size=15, keep=REAL_CARDS):
+    """A side deck of `keep` cards of the real one and staples, the common ones more often, in the usual numbers."""
+    real = [c for c, k in side.items() for _ in range(k)]
+    out = Counter(rng.sample(real, min(keep, len(real))))
+    have = Counter()
+    for c, k in (main + out).items():
+        have[canon(c)] += k
+    pool = {c: n**0.5 for c, (n, _, limit) in staples.items() if have[canon(c)] < limit}
+    while pool and sum(out.values()) < size:
+        c = rng.choices(list(pool), list(pool.values()))[0]
+        del pool[c]
+        _, copies, limit = staples[c]
+        k = min(rng.choice(copies), limit - have[canon(c)], size - sum(out.values()))
+        out[c] += k
+    return out
 
 
 def load_guesser(path, codes, emb, cards):
@@ -225,6 +270,7 @@ class Match:
     def __init__(self, decks, start):
         self.decks, self.start, self.results, self.swaps = decks, start, [], ((), ())
         self.seen = ([], [])  # per player and earlier duel: the opponent's cards
+        self.mine = None  # player 0's side deck, if it is not the list's own
 
     def game(self, env, seed):
         d = [sided(env, n, s) for n, s in zip(self.decks, self.swaps)]
@@ -238,18 +284,26 @@ class Match:
         # after a draw the other player starts
         self.start = 1 - self.start if winner is None else 1 - self.results[-1]
 
-    def side(self, env, sider, strategies):
-        self.swaps = tuple(sider.side(strategies[p], self.decks[p], *env.cards[self.decks[p]], p == self.start, self.seen[p])
-                           if sider else () for p in (0, 1))
+    def cards(self, env, p):
+        main, side = env.cards[self.decks[p]]
+        return main, side if p or self.mine is None else self.mine
+
+    def side(self, env, sider, strategies, earlier=None):
+        who = [earlier if s == EARLIER else sider for s in strategies]
+        self.swaps = tuple(who[p].side(M.STACKED if s == EARLIER else s, self.decks[p], *self.cards(env, p), p == self.start, self.seen[p])
+                           if who[p] else () for p, s in enumerate(strategies))
 
 
 def train_batch(player, env, sider, rng, deals, a):
     draw = np.random.default_rng(rng.randrange(2**63))
     ms = []
     for _ in range(deals):
-        me = env.focus if env.focus and rng.random() < a.focus_share else rng.choice(env.sided)
+        staples = rng.random() < a.staples
+        me = env.focus if env.focus and rng.random() < a.focus_share else rng.choice(env.train if staples else env.sided)
         opp = rng.choice([n for n in env.train if n != me])
         ms.append(Match((me, opp), rng.randrange(2)))
+        if staples:
+            ms[-1].mine = staple_side(*env.cards[me], env.staples, env.canon, rng)
     seed = lambda: rng.randrange(*SEEDS["train"])
     third = [rng.random() < a.third for _ in ms]
     for later in (False, True):
@@ -263,7 +317,7 @@ def train_batch(player, env, sider, rng, deals, a):
     out, games = [], []
     for m in ms:
         me, opp = m.decks
-        main, side = env.cards[me]
+        main, side = m.cards(env, 0)
         osided = sider is not None and rng.random() < 0.5
         m.side(env, sider, (M.NEVER, M.STACKED if osided else M.NEVER))
         blind = rng.random() < 0.5
@@ -277,26 +331,27 @@ def train_batch(player, env, sider, rng, deals, a):
             m.swaps = (tuple(swaps), m.swaps[1])
             games.append(m.game(env, s))
         out.append({"deck": me, "opp": opp, "first": first, "seed": s, "osided": osided, "blind": blind, "after": len(m.results),
-                    "seen": [sorted(d.items()) for d in m.seen[0]], "swaps": [list(p) for p in arms], "win": []})
+                    "seen": [sorted(d.items()) for d in m.seen[0]], "swaps": [list(p) for p in arms], "win": [],
+                    **({} if m.mine is None else {"side": sorted(m.mine.items())})})
     res = player.play(games)
     for k, r in enumerate(out):
         r["win"] = [0.5 if w is None else float((w == 0) == r["first"]) for w, _, _ in res[k * ARMS:(k + 1) * ARMS]]
     return out
 
 
-def test_batch(player, env, sider, rng, deals, a):
+def test_batch(player, env, sider, rng, deals, a, earlier=None):
     """Every strategy of player 0 plays the same deals and the same duel 1. Player 1 sides by the full model."""
     held, ms = [n for n in env.held if n != env.focus], []
     for _ in range(deals):
         me = env.focus or rng.choice(env.sided)
         opp, seeds = rng.choice(held), [rng.randrange(*SEEDS["test"]) for _ in range(3)]
-        ms += [(Match((me, opp), start), cell, seeds, start) for start in (0, 1) for cell in CELLS]
+        ms += [(Match((me, opp), start), cell, seeds, start) for start in (0, 1) for cell in [*CELLS, *([EARLIER] if earlier else [])]]
     for duel in range(3):
         jobs = {}
         for m, cell, seeds, _ in ms:
             if S.score(m.results) is None:
                 if duel:
-                    m.side(env, sider, (cell, M.STACKED))
+                    m.side(env, sider, (cell, M.STACKED), earlier)
                 # strategies that agree so far play the same duel only once
                 jobs.setdefault((m.decks, m.swaps, m.start, seeds[duel]), []).append(m)
         res = player.play([same[0].game(env, k[3]) for k, same in jobs.items()], watch=True)
@@ -315,13 +370,14 @@ def worker(a):
     player = SD.Player(a.device, a.envs, ckpt=a.ckpt, emb=a.emb)
     rng = random.Random(f"{a.phase}-{a.tag}-{os.getpid()}-{time.time_ns()}")
     out, stamp, sider = Path(a.work) / f"{a.phase}-{a.tag}.jsonl", None, None
+    earlier = read_model(env, Path(a.work) / "earlier.npz") if a.phase == "test" else None
     while True:
         model = Path(a.work) / ("plans.npz" if a.phase == "train" else "final.npz")
         if model.exists() and model.stat().st_mtime != stamp:
             stamp, sider = model.stat().st_mtime, read_model(env, model)
         signal.alarm(a.limit)  # see side_deck.worker
         r = (train_batch(player, env, sider, rng, a.deals, a) if a.phase == "train"
-             else test_batch(player, env, sider, rng, max(1, a.deals // 2), a))
+             else test_batch(player, env, sider, rng, max(1, a.deals // 2), a, earlier))
         signal.alarm(0)
         with open(out, "a") as f:
             f.write("".join(json.dumps(x) + "\n" for x in r))
@@ -337,7 +393,8 @@ def fit(a, final=False):
     deals = []
     for r in data:
         known = env.guess.known([dict(d) for d in r["seen"]], env.same[r["opp"]] if r["blind"] else frozenset())
-        s = M.Situation(r["deck"], *env.cards[r["deck"]], r["first"], known.vector())
+        main, side = env.cards[r["deck"]]
+        s = M.Situation(r["deck"], main, Counter(dict(r["side"])) if "side" in r else side, r["first"], known.vector())
         deals.append((env.label[r["opp"]], s, [([tuple(x) for x in w], y - r["win"][0]) for w, y in zip(r["swaps"][1:], r["win"][1:])]))
     lams = SD.parse_lams(a.lam_grid)
     full = M.SideModel(env.space, env.named, env.focus).fit(deals, lams)
@@ -376,6 +433,23 @@ def guess_quality(a, env, tests):
     return ["guessed deck against the real one (1 = the same):", *out] if out else []
 
 
+
+def side_values(env, model, top=25):
+    """The cards to bring for the focus deck: the value of each staple and own side card against an unknown opponent."""
+    main, side = env.cards[env.focus]
+    cards = sorted({*env.staples, *side})
+    rows = 0
+    for first in (True, False):
+        s = M.Situation(env.focus, main, side, first, np.zeros(3 * M.OPP))
+        x = model.rows(s, [*cards, *main])
+        out = (x[len(cards):] * np.array([main[c] for c in main])[:, None]).sum(0) / sum(main.values())
+        rows = rows + (x[:len(cards)] - out) / 2  # instead of an average card of the main deck
+    value, error = rows @ model.mean, np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", rows, model.cov, rows), 0))
+    order = np.argsort(error - value)[:top]
+    return ["side deck cards by value - error, for one copy instead of an average main deck card (* = in the side deck now):",
+            *(f"  {cards[i]:>10}{'*' if cards[i] in side else ' '} {100 * value[i]:+5.1f} +- {100 * error[i]:.1f} pp" for i in order)]
+
+
 def report(a):
     env = fit.env = getattr(fit, "env", None) or Env(a)
     tests = SD.rows(f"{a.work}/test-*.jsonl")
@@ -407,7 +481,12 @@ def report(a):
     won = lambda r: 0.5 if r["results"][2] is None else float(r["results"][2] == 0)
     line("duel 3: cards of duels 1 and 2, instead of duel 1 only", M.STACKED, M.FIRST, won,
          lambda n, o: len(n["results"]) == 3 and len(o["results"]) == 3)
-    text = "\n".join(lines + guess_quality(a, env, tests))
+    line("side model, instead of the model of --extend", M.STACKED, EARLIER)
+    lines += guess_quality(a, env, tests)
+    final = Path(a.work) / "final.npz"
+    if env.focus and final.exists():
+        lines += side_values(env, read_model(env, final).general)
+    text = "\n".join(lines)
     (Path(a.work) / "report.txt").write_text(text + "\n")
     return text
 
@@ -422,6 +501,8 @@ def main():
     p.add_argument("--focus-share", type=float, default=0.5, help="share of the training deals it plays")
     p.add_argument("--held-percent", type=int, default=10, help="share of the deck types that is only used for the test")
     p.add_argument("--third", type=float, default=0.4, help="share of the training deals that stand before duel 3")
+    p.add_argument("--staples", type=float, default=0.0, help="share of the training deals with a side deck drawn from staples")
+    p.add_argument("--extend", default="", help="--keep folder of an earlier run to go on from; --hours are added to its duels")
     p.add_argument("--guesser-steps", type=int, default=6000, help="training steps of the deck guesser; 0 = without it")
     p.add_argument("--named", type=int, default=200, help="most used cards that get weights of their own")
     p.add_argument("--hours", type=float, default=3.0)
@@ -450,12 +531,18 @@ def main():
     else:
         work, keep = Path(a.work), Path(a.keep)
         work.mkdir(parents=True, exist_ok=True)
+        if a.extend and not (work / "lists.json").exists() and not (keep / "lists.json").exists():
+            old = Path(a.extend)
+            for f in (old / "lists.json", *old.glob("guesser.*"), *old.glob("train-*.jsonl")):
+                shutil.copy(f, work / f.name)
+            shutil.copy(old / "final.npz", work / "earlier.npz")
         for f in ("lists.json", "guesser.pt", "guesser.json"):  # an earlier run's split must stay
             if (keep / f).exists() and not (work / f).exists():
                 (work / f).write_bytes((keep / f).read_bytes())
         prepare_lists(a)
         prepare_guesser(a)
-        SD.run(a, __file__, fit, report, ["--focus-share", str(a.focus_share), "--third", str(a.third), "--named", str(a.named)])
+        SD.run(a, __file__, fit, report, ["--focus-share", str(a.focus_share), "--third", str(a.third), "--named", str(a.named),
+                                            "--staples", str(a.staples)])
 
 
 if __name__ == "__main__":

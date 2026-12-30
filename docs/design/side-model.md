@@ -25,6 +25,12 @@ A swap is only made if its gain is larger than its error.
   model, the guess nor the guesser sees them.
 - A training deal comes after one or two duels of a simulated match. The unsided deck and 5 plans play the same deal in the
   same seat. In half of the deals the guess may not use lists of the opponent's type, or the model would trust every guess.
+- `--staples 0.4`: in this share of the deals the deck that sides keeps 5 cards of its side deck and draws the rest from
+  the cards that at least 5 training side decks hold, common ones more often, within the most copies a list plays. In the
+  lists a card mostly comes with the decks that want it, so its own value is hard to tell; here it is tried in many decks.
+  Opponents and the test keep their real side decks. The report lists the staples with the best value for `--focus`.
+- `--extend DIR` goes on with the lists and duels of an earlier run, and the test plays the earlier model on the same deals.
+  A gain can then come from the staples or just from more duels.
 - The test plays whole matches against held-out decks, on the same deals: no siding, the same swaps against everyone, the
   model with the cards of duel 1, the model with all cards. The opponent always sides with the model. The intervals are over
   opponents.

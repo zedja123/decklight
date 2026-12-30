@@ -383,8 +383,8 @@ class Sider:
         if strategy == NEVER:
             return ()
         s = self.situation(deck, main, side, first, seen[:1] if strategy == FIRST else seen)
-        # the main and the side deck are part of the deck's name here: a match always starts from the same list
-        key = (strategy == GENERAL, deck, first, b"" if strategy == GENERAL else s.known.tobytes())
+        # the main deck is part of the deck's name here; the side deck can be another one (side_model.py --staples)
+        key = (strategy == GENERAL, deck, frozenset(side.items()), first, b"" if strategy == GENERAL else s.known.tobytes())
         if key not in self._plans:
             self._plans[key] = tuple((self.general if strategy == GENERAL else self.full).plan(s)[0])
         return self._plans[key]
