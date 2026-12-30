@@ -12,6 +12,7 @@
 --focus: this deck plays --focus-share of the training deals and all test matches. Custom cards: YGO_EXTRA_CARDS, YGO_EMB.
 --staples 0.4: in this share of the training deals the deck that sides has most of its side deck drawn from the cards that
 many side decks hold. Each card is then tried in many decks, and --focus tries cards it does not run (listed in the report).
+--test-decks all: a model for many decks. Use a small --focus-share with it.
 --extend DIR: start with the lists and training duels of an earlier --keep folder; the test also plays against its model.
 Everything is copied to --keep; the same command goes on where it stopped. Result: <keep>/final.npz and report.txt.
 Method: docs/design/side-model.md.
@@ -179,6 +180,7 @@ class Env:
                 raise SystemExit(f"cards of --focus without a text in {a.emb}: {sorted(missing)} (set YGO_EMB)")
         self.cards = {n: M.split_deck(d.main, d.side, self.types) for n, d in self.decks.items()}
         self.sided = [n for n in self.train if sum(self.cards[n][1].values()) >= 10]
+        self.held_sided = [n for n in self.held if n != self.focus and sum(self.cards[n][1].values()) >= 10]
         if self.focus and not self.cards[self.focus][1]:
             raise SystemExit("--focus has no side deck")
         known = [(Counter(d.main) + Counter(d.extra), Counter(d.side)) for d in (self.decks[n] for n in self.train)]
@@ -343,8 +345,11 @@ def test_batch(player, env, sider, rng, deals, a, earlier=None):
     """Every strategy of player 0 plays the same deals and the same duel 1. Player 1 sides by the full model."""
     held, ms = [n for n in env.held if n != env.focus], []
     for _ in range(deals):
-        me = env.focus or rng.choice(env.sided)
-        opp, seeds = rng.choice(held), [rng.randrange(*SEEDS["test"]) for _ in range(3)]
+        if env.focus and a.test_decks == "focus":
+            me = env.focus
+        else:
+            me = rng.choice(env.held_sided if env.held_sided and rng.random() < 0.5 else env.sided)
+        opp, seeds = rng.choice([n for n in held if env.label[n] != env.label[me]]), [rng.randrange(*SEEDS["test"]) for _ in range(3)]
         ms += [(Match((me, opp), start), cell, seeds, start) for start in (0, 1) for cell in [*CELLS, *([EARLIER] if earlier else [])]]
     for duel in range(3):
         jobs = {}
@@ -478,6 +483,10 @@ def report(a):
     line("the same swaps against everyone, instead of no siding", M.GENERAL, M.NEVER)
     line("side model, instead of no siding", M.STACKED, M.NEVER)
     line("side model, instead of the same swaps against everyone", M.STACKED, M.GENERAL)
+    if a.test_decks == "all":
+        for name, own in (("a deck of the training lists", set(env.sided)), ("a deck it never met", set(env.held_sided))):
+            line(f"  the same, siding for {name}", M.STACKED, M.GENERAL, keep=lambda n, o, own=own: n["decks"][0] in own)
+            line(f"  instead of no siding, for {name}", M.STACKED, M.NEVER, keep=lambda n, o, own=own: n["decks"][0] in own)
     won = lambda r: 0.5 if r["results"][2] is None else float(r["results"][2] == 0)
     line("duel 3: cards of duels 1 and 2, instead of duel 1 only", M.STACKED, M.FIRST, won,
          lambda n, o: len(n["results"]) == 3 and len(o["results"]) == 3)
@@ -499,6 +508,8 @@ def main():
     p.add_argument("--sources", default=SOURCES, help="folders and .ydk files with decklists, comma separated")
     p.add_argument("--focus", default="", help="one deck (name in decks/pool or .ydk) that is trained more and tested")
     p.add_argument("--focus-share", type=float, default=0.5, help="share of the training deals it plays")
+    p.add_argument("--test-decks", choices=["focus", "all"], default="focus",
+                   help="all: the test sides for random decks, half of them never trained on, not for --focus")
     p.add_argument("--held-percent", type=int, default=10, help="share of the deck types that is only used for the test")
     p.add_argument("--third", type=float, default=0.4, help="share of the training deals that stand before duel 3")
     p.add_argument("--staples", type=float, default=0.0, help="share of the training deals with a side deck drawn from staples")
@@ -542,7 +553,7 @@ def main():
         prepare_lists(a)
         prepare_guesser(a)
         SD.run(a, __file__, fit, report, ["--focus-share", str(a.focus_share), "--third", str(a.third), "--named", str(a.named),
-                                            "--staples", str(a.staples)])
+                                            "--staples", str(a.staples), "--test-decks", a.test_decks])
 
 
 if __name__ == "__main__":

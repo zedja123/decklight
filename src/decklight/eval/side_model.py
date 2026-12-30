@@ -286,7 +286,7 @@ class SideModel:
                 err += sum(float(((y - x @ w) ** 2).sum()) for x, y, _ in store[k])
             score[lam] = err
         self.lam = min(score, key=score.get)
-        self.skill = 1 - score[self.lam] / base
+        self.skill = 1 - score[self.lam] / base if base else 0.0  # base 0: no swap changed a result yet
         self.helps = self.skill > 0
         inv = np.linalg.inv(h + self.lam * eye)
         self.mean = inv @ b

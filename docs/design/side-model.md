@@ -31,6 +31,8 @@ A swap is only made if its gain is larger than its error.
   Opponents and the test keep their real side decks. The report lists the staples with the best value for `--focus`.
 - `--extend DIR` goes on with the lists and duels of an earlier run, and the test plays the earlier model on the same deals.
   A gain can then come from the staples or just from more duels.
+- `--test-decks all` is for one model that sides many decks. The test then sides for random decks, half of them from
+  held-out types, and the report shows both halves. Use it with a small `--focus-share`.
 - The test plays whole matches against held-out decks, on the same deals: no siding, the same swaps against everyone, the
   model with the cards of duel 1, the model with all cards. The opponent always sides with the model. The intervals are over
   opponents.
