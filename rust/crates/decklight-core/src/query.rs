@@ -253,11 +253,16 @@ pub fn parse_location(buf: &[u8], controller: u32, location: u32) -> Result<Vec<
 }
 
 /// Whether the one `get_infos` record starting at `pos` carries `QUERY_OWNER` (`MSG_UPDATE_CARD`).
-pub fn record_has_owner(buf: &[u8], mut pos: usize) -> bool {
+pub fn record_has_owner(buf: &[u8], pos: usize) -> bool {
+    record_has(buf, pos, C::QUERY_OWNER)
+}
+
+/// Whether the get_infos record starting at `pos` carries the query field `want`.
+pub fn record_has(buf: &[u8], mut pos: usize, want: u32) -> bool {
     loop {
         let (Ok(size), Ok(flag)) = (u16_at(buf, pos), u32_at(buf, pos + 2)) else { return false };
         pos += 2 + size as usize;
-        if flag == C::QUERY_OWNER {
+        if flag == want {
             return true;
         }
         if flag == C::QUERY_END || size == 0 {
@@ -268,6 +273,11 @@ pub fn record_has_owner(buf: &[u8], mut pos: usize) -> bool {
 
 /// Whether a QueryLocation buffer's records carry `QUERY_OWNER` (our hosts send it; Project Ignis rooms do not).
 pub fn location_has_owner(buf: &[u8]) -> bool {
+    location_has(buf, C::QUERY_OWNER)
+}
+
+/// Whether any record of a QueryLocation buffer carries the query field `want`.
+pub fn location_has(buf: &[u8], want: u32) -> bool {
     let mut pos = 4usize;
     while pos + 2 <= buf.len() {
         let Ok(size) = u16_at(buf, pos) else { return false };
@@ -278,7 +288,7 @@ pub fn location_has_owner(buf: &[u8]) -> bool {
         loop {
             let (Ok(size), Ok(flag)) = (u16_at(buf, pos), u32_at(buf, pos + 2)) else { return false };
             pos += 2 + size as usize;
-            if flag == C::QUERY_OWNER {
+            if flag == want {
                 return true;
             }
             if flag == C::QUERY_END || size == 0 {

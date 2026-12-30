@@ -115,9 +115,9 @@ def _resolve_cfg(engine, rec):
     raise AssertionError(f"no deck combo replays game {rec.get('game_idx')}")
 
 
-def _stream_game(rec, seat):
-    engine = Engine()
-    cfg = _resolve_cfg(engine, rec)
+def _stream_game(rec, seat, engine=None, cfg=None, refills=False, card_cols=None):
+    engine = engine or Engine()
+    cfg = cfg or _resolve_cfg(engine, rec)
     truth = PyEnv(engine, cfg, auto_single=True)
     obs = truth.reset()
     truth_obs = []
@@ -138,7 +138,8 @@ def _stream_game(rec, seat):
     env = PyEnv(engine, cfg, auto_single=False)
     env.reset()
     deck = cfg.deck0 if seat == 0 else cfg.deck1
-    st = StreamView({"main": list(deck.main), "extra": list(deck.extra)}, engine.cards, seat=seat)
+    st = StreamView({"main": list(deck.main), "extra": list(deck.extra)}, engine.cards, seat=seat,
+                    refills=refills)
     n0, e0 = len(cfg.deck0.main), len(cfg.deck0.extra)
     n1, e1 = len(cfg.deck1.main), len(cfg.deck1.extra)
     st.feed(P.build_start(cfg.lp, n0, e0, n1, e1, seat))
@@ -172,6 +173,8 @@ def _stream_game(rec, seat):
             assert st.decision is not None and st.needs_answer
             assert [o.kind for o in st.opts] == [o.kind for o in env.opts]
             ta, sa = truth_obs[ti], st.obs()
+            if card_cols is not None:
+                ta, sa = ({**o, "cards": o["cards"][:, :card_cols]} for o in (ta, sa))
             for k in ("cards", "card_mask", "global", "chain", "chain_mask", "actions", "action_mask"):
                 assert ta[k].shape == sa[k].shape, k
                 assert (ta[k] == sa[k]).all(), f"{k} differs at step {i}"
@@ -332,6 +335,52 @@ def test_overlay_attach_and_detach_track_the_holder():
     st.feed(detach)
     assert st.query_location(0, C.LOCATION_EXTRA)[0].overlay == ()
     assert st.query_location(0, C.LOCATION_GRAVE)[0].code == 10
+
+
+def _drop_field(buf: bytes, flag: int) -> bytes:
+    """Query records without one field, as a server that does not ask for it sends them."""
+    out, pos = b"", 0
+    while pos < len(buf):
+        size = struct.unpack_from("<H", buf, pos)[0]
+        rec = buf[pos : pos + 2 + size]
+        if size == 0 or struct.unpack_from("<I", rec, 2)[0] != flag:
+            out += rec
+        pos += 2 + size
+    return out
+
+
+def test_refresh_without_materials_keeps_the_known_ones():
+    """Project Ignis rooms refresh the field without QUERY_OVERLAY_CARD: the materials come from the moves."""
+    st = StreamState([99], [500], _db(99, 500, 600, 700), seat=0)
+
+    def refresh(loc, seq, code):
+        card = CardState(0, loc, seq, code=code, position=C.POS_FACEUP_ATTACK)
+        rows = [None] * seq + [card]
+        raw = F.encode_update_data(0, loc, rows, False)
+        st.feed(raw[:7] + _drop_field(raw[7:], C.QUERY_OVERLAY_CARD))
+        raw = F.encode_update_card(0, loc, seq, card, False)
+        st.feed(raw[:4] + _drop_field(raw[4:], C.QUERY_OVERLAY_CARD))
+
+    def move(code, src, dst):
+        st.feed(bytes([C.MSG_MOVE]) + struct.pack("<I", code) + src + dst + struct.pack("<I", 0))
+
+    up = C.POS_FACEUP_ATTACK
+    over = C.LOCATION_OVERLAY
+    refresh(C.LOCATION_EXTRA, 0, 500)
+    # the materials are attached while the host is still in the extra deck
+    for i, code in enumerate((600, 700)):
+        move(code, _loc(0, C.LOCATION_GRAVE, 0), _loc(0, C.LOCATION_EXTRA | over, 0, i))
+    move(500, _loc(0, C.LOCATION_EXTRA, 0), _loc(0, C.LOCATION_MZONE, 2, up))
+    refresh(C.LOCATION_MZONE, 2, 500)
+    assert st.query_location(0, C.LOCATION_MZONE)[2].overlay == (600, 700)
+    move(600, _loc(0, C.LOCATION_MZONE | over, 2, 0), _loc(0, C.LOCATION_GRAVE, 0, up))
+    refresh(C.LOCATION_MZONE, 2, 500)
+    assert st.query_location(0, C.LOCATION_MZONE)[2].overlay == (700,)
+    # a monster that left the field and comes back has none
+    move(500, _loc(0, C.LOCATION_MZONE, 2, up), _loc(0, C.LOCATION_GRAVE, 1, up))
+    move(500, _loc(0, C.LOCATION_GRAVE, 1, up), _loc(0, C.LOCATION_MZONE, 2, up))
+    refresh(C.LOCATION_MZONE, 2, 500)
+    assert st.query_location(0, C.LOCATION_MZONE)[2].overlay == ()
 
 
 def test_set_then_pos_change_fills_card_db_stats():

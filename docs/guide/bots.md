@@ -17,6 +17,7 @@ emb = "../emb.npz"                         # optional (merged card embeddings)
 cards = ["../cards"]                       # optional custom card dirs
 device = "cpu"                             # optional
 seed = 0                                   # optional RNG seed (0 = random)
+deck_refills = true                        # optional: the room's rules add cards to its Deck (config/boss_battle)
 ```
 
 Rules:

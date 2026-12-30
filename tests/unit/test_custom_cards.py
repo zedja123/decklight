@@ -9,6 +9,7 @@ import sys
 
 import numpy as np
 import pytest
+import torch
 
 from decklight.cards import effect_strings as ES
 from decklight.cards import embed as E
@@ -104,6 +105,31 @@ def test_custom_codes_load(monkeypatch, tmp_path):
     assert R.index_scripts()[f"c{CODE}.lua"] == d / "script" / f"c{CODE}.lua"
     assert E.card_texts()[CODE] == ("Fake Custom", "Fake custom card text.")
     assert ES.card_strings()[ES.desc_key(CODE, 0)] == STRS[0]
+
+
+def test_merge_sorts_codes_so_the_model_finds_every_card(monkeypatch, tmp_path):
+    """The stock file has one break in its code order; CardText's binary search then misses cards. A merge fixes it."""
+    from decklight.model.policy import CardText
+
+    monkeypatch.setenv(R.EXTRA_CARDS_ENV, str(_make_extra(tmp_path)))
+    base = _card_base(tmp_path)
+    z = dict(np.load(base))
+    order = np.r_[np.arange(100, len(z["codes"])), np.arange(100)]
+    np.savez_compressed(base, **{k: v[order] if v.ndim else v for k, v in z.items()})
+    out = tmp_path / "merged.npz"
+    E.append_card_embeddings(base, out, dim=DIM, encode=_fake_encode)
+    m = np.load(out)
+    assert (np.diff(m["codes"]) > 0).all() and CODE in m["codes"]
+    row = {int(c): i for i, c in enumerate(m["codes"])}
+    for i in (0, 50, len(order) - 1):  # each code keeps its own vectors
+        c = int(z["codes"][i])
+        assert np.array_equal(m["card"][row[c]], z["card"][i])
+        assert np.array_equal(m["effects"][row[c]], z["effects"][i])
+    codes = torch.from_numpy(m["codes"])
+    net = CardText(m["codes"], m["card"], m["effects"], m["n_effects"], 8)
+    with torch.no_grad():
+        unknown = net(torch.zeros(1, dtype=torch.long))
+        assert not (net(codes) == unknown).all(-1).any()
 
 
 def test_only_missing_cards_merge(monkeypatch, tmp_path):

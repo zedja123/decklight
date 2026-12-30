@@ -21,6 +21,12 @@ policy on both sides, and then tests the plans in whole best-of-3 matches. No ro
   seat it expects.
 - Strategies: never side and go first; side; side and also choose the better seat. All combinations play the same deals.
 
+## One deck, together with its fine-tune
+`scripts/train/match_specialist.py` takes one deck and a list of opponents and runs in turns: play training, side plans,
+play training in which a share of the duels are duels of simulated matches (sided lists, the loser chooses who starts),
+side plans again, and a match test of the base bot against the new one. It uses `side_deck.py --focus`, where every duel
+has the focus deck on one side, and the match duels reach `train_rl.py` as `--dags-starts` with an empty prefix.
+
 ## Limits
 - After duel 1 each player is assumed to know the opponent's deck, but not its side deck or what it swapped.
 - Duel 3 uses the same plan as duel 2 for the same seat. There is no bluffing, and nothing is learned from the cards

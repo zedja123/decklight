@@ -126,10 +126,15 @@ def parse_location(buf: bytes, controller: int, location: int) -> list[CardState
 
 def record_has_owner(buf: bytes, pos: int) -> bool:
     """Whether the one get_infos record starting at `pos` carries QUERY_OWNER (MSG_UPDATE_CARD)."""
+    return record_has(buf, pos, C.QUERY_OWNER)
+
+
+def record_has(buf: bytes, pos: int, want: int) -> bool:
+    """Whether the get_infos record starting at `pos` carries the query field `want`."""
     while pos + 6 <= len(buf):
         size, flag = struct.unpack_from("<HI", buf, pos)
         pos += 2 + size
-        if flag == C.QUERY_OWNER:
+        if flag == want:
             return True
         if flag == C.QUERY_END or size == 0:
             return False
@@ -138,6 +143,11 @@ def record_has_owner(buf: bytes, pos: int) -> bool:
 
 def location_has_owner(buf: bytes) -> bool:
     """Whether a QueryLocation buffer's records carry QUERY_OWNER (our hosts send it; Project Ignis rooms do not)."""
+    return location_has(buf, C.QUERY_OWNER)
+
+
+def location_has(buf: bytes, want: int) -> bool:
+    """Whether any record of a QueryLocation buffer carries the query field `want`."""
     pos = 4
     while pos + 2 <= len(buf):
         (size,) = struct.unpack_from("<H", buf, pos)
@@ -147,7 +157,7 @@ def location_has_owner(buf: bytes) -> bool:
         while pos + 6 <= len(buf):
             size, flag = struct.unpack_from("<HI", buf, pos)
             pos += 2 + size
-            if flag == C.QUERY_OWNER:
+            if flag == want:
                 return True
             if flag == C.QUERY_END or size == 0:
                 break

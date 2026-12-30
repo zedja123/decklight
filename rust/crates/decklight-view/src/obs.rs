@@ -543,6 +543,12 @@ impl<'e> StreamObs<'e> {
         }
     }
 
+    /// See `StreamState::with_refills`.
+    pub fn with_refills(mut self, on: bool) -> Self {
+        self.state = self.state.with_refills(on);
+        self
+    }
+
     pub fn seat(&self) -> u32 {
         self.state.seat
     }

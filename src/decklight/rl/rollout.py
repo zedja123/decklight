@@ -730,7 +730,7 @@ class Collector:
                             g = int(self.ep_group[i])
                             fin_group.append(-1 if g < 0 else 2 * g + seat)
                         n_fin += len(sl)
-                        if self.focus_idx is not None:
+                        if self.focus_idx is not None and not is_dags:  # starts bring their own decks, not the pool draw
                             focus_traj_n += 1
                             if (f0 if seat == 0 else f1):
                                 focus_traj += 1

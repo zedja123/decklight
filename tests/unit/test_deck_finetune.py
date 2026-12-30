@@ -5,6 +5,7 @@ Fast: no GPU, no training runs, no real games.
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -107,6 +108,32 @@ def test_apply_focus_deck_learner_gauntlet():
     assert train == pool + gaunt + [focus] * 15
     assert idx == set(range(15, 30))
     assert len(idx) / len(train) == pytest.approx(0.5)
+
+
+def test_decks_without_text_names_the_missing_codes():
+    tr = _load("train_rl")
+    decks = [_deck([1, 2, 2, 9], [7]), _deck([1, 8])]
+    assert tr.decks_without_text(decks, np.array([1, 2, 7])) == [8, 9]
+    assert tr.decks_without_text(decks, np.array([9, 8, 7, 2, 1])) == []
+
+
+def test_focus_deck_without_text_stops_the_run(tmp_path):
+    """A custom card absent from the embeddings stops the run before training, and YGO_EMB names the file read."""
+    root = SCRIPTS.parent
+    if not (root / "data/cache/ppoB40/best.pt").is_file():
+        pytest.skip("no released policy")
+    src = root / "data/cards/emb/qwen3-0.6b-d512.npz"
+    z = dict(np.load(src))
+    emb = tmp_path / "short.npz"
+    np.savez(emb, **{k: v[:-1] if v.ndim else v for k, v in z.items()})
+    gone = int(z["codes"][-1])
+    deck = tmp_path / "d.ydk"
+    deck.write_text("#main\n" + f"{gone}\n" * 3 + f"{int(z['codes'][0])}\n" * 37 + "#extra\n!side\n")
+    r = subprocess.run([sys.executable, str(root / "scripts/train/train_rl.py"), "--focus-deck", str(deck), "--init",
+                        str(root / "data/cache/ppoB40/best.pt"), "--device", "cpu", "--out", str(tmp_path / "o")],
+                       capture_output=True, text=True, env={**os.environ, "YGO_EMB": str(emb)}, check=False)
+    assert r.returncode != 0
+    assert "have no text" in r.stdout + r.stderr and str(gone) in r.stdout and str(emb) in r.stdout
 
 
 def test_focus_log_fields():

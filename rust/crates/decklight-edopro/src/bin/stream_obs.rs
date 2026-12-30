@@ -2,7 +2,7 @@
 //!
 //!     stream_obs --pairs A:B ... --games N --seed S --choice-seed C [--game-offset O]
 //!                [--cdb-dir DIR] [--scripts-dir DIR] [--extra-dir DIR]...
-//!                --packets FILE.gz --dump FILE.gz [--state FILE.gz]
+//!                [--deck-refills SEAT] --packets FILE.gz --dump FILE.gz [--state FILE.gz]
 //!
 //! Plays games like `stream_frames` (same host packet stream for both seats), but the seat side is the full
 //! `decklight_view::StreamObs` port of Python's `StreamView`. At every seat decision with more than one option
@@ -197,6 +197,7 @@ fn main() {
     let (mut games, mut seed, mut cseed, mut offset) = (1u64, 0u64, 0u64, 0u64);
     let mut extra: Vec<PathBuf> = Vec::new();
     let (mut packets, mut dump, mut state_out) = (None, None, None);
+    let mut refills: Option<u32> = None; // the seat whose deck the rules refill
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].clone();
@@ -223,6 +224,7 @@ fn main() {
             "--extra-dir" => extra.push(PathBuf::from(need())),
             "--packets" => packets = Some(PathBuf::from(need())),
             "--dump" => dump = Some(PathBuf::from(need())),
+            "--deck-refills" => refills = Some(need().parse().unwrap_or_else(|_| die("--deck-refills"))),
             "--state" => state_out = Some(PathBuf::from(need())),
             s => die(&format!("unknown argument {s}")),
         }
@@ -308,8 +310,8 @@ fn main() {
         let pending = env.reset(&mut env_obs).unwrap_or_else(|e| die(&e));
 
         let mut views = [
-            StreamObs::new(&m0, &deck0.extra, &cards, 0, &engine),
-            StreamObs::new(&m1, &deck1.extra, &cards, 1, &engine),
+            StreamObs::new(&m0, &deck0.extra, &cards, 0, &engine).with_refills(refills == Some(0)),
+            StreamObs::new(&m1, &deck1.extra, &cards, 1, &engine).with_refills(refills == Some(1)),
         ];
         let mut pkt_i = [0usize; 2];
         let mut decisions = [0usize; 2];

@@ -212,6 +212,12 @@ def focus_copies(n_other: int, share: float) -> int:
     return max(1, round(share * n_other / (1.0 - share)))
 
 
+def decks_without_text(decks, codes) -> list[int]:
+    """Card codes of `decks` that the embeddings lack: the model reads each of them as the one "unknown" card."""
+    have = {int(c) for c in codes}
+    return sorted({int(c) for d in decks for c in (*d.main, *d.extra)} - have)
+
+
 def apply_focus_deck(pool_train: list, g_decks: list, focus_decks, share: float,
                      learner_gauntlet: int) -> tuple[list, set[int], list, list]:
     """Insert the focus deck(s) into the training list so a uniformly drawn seat holds one with ≈ share.
@@ -1646,7 +1652,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--init", type=Path, required=True, help="BC checkpoint (its metrics.jsonl gives the architecture)")
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--emb", type=Path, default=ROOT / "data/cards/emb/qwen3-0.6b-d512.npz")
+    ap.add_argument("--emb", type=Path,
+                    default=os.environ.get("YGO_EMB") or ROOT / "data/cards/emb/qwen3-0.6b-d512.npz",
+                    help="card text embeddings (default: $YGO_EMB, as in the product, then the stock file)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--envs", type=int, default=512)  # open trajectories must fit --store (≈ envs × 550)
     _eff = _effective_cores()
@@ -2077,6 +2085,12 @@ def main() -> None:
     hist, known = int(a.get("hist", 0) or 0), bool(a.get("known", False))
     observable = bool(a.get("observable_history", False))  # X2-style student: reads obs_history (NOTEBOOK 2026-11-10)
     emb = dict(np.load(args.emb))
+    if args.focus_deck is not None:
+        no_text = decks_without_text(focus_decks, emb["codes"])
+        if no_text:
+            fail2(f"--focus-deck: {len(no_text)} cards have no text in {args.emb}, so the model cannot tell them "
+                  f"apart: {no_text}. Build a merged file (scripts/data/embed_cards.py --only-missing, with "
+                  f"YGO_EXTRA_CARDS set) and set YGO_EMB to it")
     use_q_policy = args.adv == "vrpo" and not args.priv_critic
     use_q_critic = args.adv == "vrpo" and bool(args.priv_critic)
     model = load_net(args.init, emb, a, value=True, q=use_q_policy).to(dev).eval()
